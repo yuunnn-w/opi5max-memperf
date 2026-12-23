@@ -75,26 +75,24 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl python3 python3-yaml ca-certificates build-essential patch patchutils xz-utils
 
-      - name: Restore ccache (cross-compile cache)
-        uses: actions/cache@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
         with:
           path: /var/tmp/opi5max-memperf-ccache
-          key: opi5max-ccache-v1-${{ github.run_id }}
+          key: opi5max-ccache-v2-${{ github.run_id }}
           restore-keys: |
+            opi5max-ccache-v2-
             opi5max-ccache-v1-
-          save-always: true
 
       - name: Restore upstream rootfs and snap-seed cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /var/tmp/opi5max-memperf-work/orangepi-build/external/cache/rootfs
-          key: opi5max-rootfs-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-v1-${{ github.run_id }}
+          key: opi5max-rootfs-v2-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-${{ github.run_id }}
           restore-keys: |
-            opi5max-rootfs-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-v1-
-            opi5max-rootfs-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-
-          save-always: true
+            opi5max-rootfs-v2-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-
 
-      - name: Build patched image from upstream orangepi-build
+      - name: Stage 1 - Build rootfs cache package (rootfs .tar.lz4 + snap seed)
         run: |
           set -euo pipefail
           if [[ "${{ inputs.pin_upstream || false }}" == "true" ]]; then
@@ -102,8 +100,6 @@ jobs:
           else
             PIN_ARG="no"
           fi
-          # build_upstream.sh runs ./build.sh natively as root (loop mount, chroot, debootstrap).
-          # Default image variant is desktop for all trigger events.
           sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
             bash scripts/build_upstream.sh \
               --repo-root "${GITHUB_WORKSPACE}" \
@@ -113,15 +109,51 @@ jobs:
               --release "${{ inputs.release || 'resolute' }}" \
               --image-variant "${{ inputs.image_variant || 'desktop' }}" \
               --ddr "${{ inputs.ddr || '2750' }}" \
-              --pin-upstream "${PIN_ARG}"
+              --pin-upstream "${PIN_ARG}" \
+              --build-opt rootfs
 
-      - name: Prune old rootfs cache archives to keep Actions cache compact
+      - name: Prune old rootfs cache archives
         if: ${{ success() }}
         run: |
           CACHE_DIR="/var/tmp/opi5max-memperf-work/orangepi-build/external/cache/rootfs"
           if [[ -d "$CACHE_DIR" ]]; then
             ls -1t "$CACHE_DIR"/*.tar.lz4 2>/dev/null | tail -n +3 | xargs -r rm -f || true
           fi
+
+      - name: Save rootfs cache immediately (independent of later stages)
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /var/tmp/opi5max-memperf-work/orangepi-build/external/cache/rootfs
+          key: opi5max-rootfs-v2-${{ inputs.release || 'resolute' }}-${{ inputs.image_variant || 'desktop' }}-${{ github.run_id }}
+
+      - name: Stage 2 - Compile kernel/U-Boot, build patched image, verify and write provenance
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.pin_upstream || false }}" == "true" ]]; then
+            PIN_ARG="yes"
+          else
+            PIN_ARG="no"
+          fi
+          sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+            bash scripts/build_upstream.sh \
+              --repo-root "${GITHUB_WORKSPACE}" \
+              --work-dir /var/tmp/opi5max-memperf-work \
+              --dist-dir "${GITHUB_WORKSPACE}/dist" \
+              --ob-ref "${{ inputs.ob_ref || 'next' }}" \
+              --release "${{ inputs.release || 'resolute' }}" \
+              --image-variant "${{ inputs.image_variant || 'desktop' }}" \
+              --ddr "${{ inputs.ddr || '2750' }}" \
+              --pin-upstream "${PIN_ARG}" \
+              --build-opt image
+
+      - name: Save ccache after Stage 2
+        if: ${{ success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /var/tmp/opi5max-memperf-ccache
+          key: opi5max-ccache-v2-${{ github.run_id }}
 
       - name: Prepare compressed Release assets (xz, split into <2 GiB parts if needed)
         # release_assets/ holds only compressed image data (.img.xz or parts), checksums, and metadata.

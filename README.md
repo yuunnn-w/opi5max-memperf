@@ -20,7 +20,7 @@
 
 | 组件 | 实现 | 是否修改上游 tracked 文件 |
 |---|---|---|
-| **BL31** | 从 `rockchip-linux/rkbin` 拉取 `rk3588_bl31_v1.56.elf`（固定 commit + SHA256 校验），通过 `userpatches/lib.config` 设置 `BL31_PATH` 并替换 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数，由上游 U-Boot 构建原生打包进 `u-boot.itb` | 否 |
+| **BL31** | 从 `rockchip-linux/rkbin` 拉取 `rk3588_bl31_v1.56.elf`（固定 commit + SHA256 校验），通过 `userpatches/lib.config` 同时导出 `BL31_PATH` 与 `BL31` 环境变量（上游 U-Boot 的 `decode_bl31.py` 从环境变量 `BL31` 读取 ELF 并拆出 `PT_LOAD` 段生成 `atf-*` 节点）并替换 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数，由上游 U-Boot 构建原生打包进 `u-boot.itb` | 否 |
 | **内核补丁** | `patches/kernel/0001`：板级 DTS 使能 `&dfi`、新增 `dmc` 节点与 4 档 OPP（528 / 1068 / 1560 / 2750 MHz，官方电压三元组）。`0002`：新增 `drivers/devfreq/rockchip_dmc.c`（BL31 DDR SMC 通信、CM0 变频、电压联动、`devfreq-event` 未就绪时的 `-EPROBE_DEFER` 处理）及 Kconfig/Makefile 条目。由 `apply_overlay.py` 安装到 `userpatches/kernel/<KERNELPATCHDIR>/`，上游 `advanced_patch` 原生应用 | 否 |
 | **内核配置** | 读取上游 `linux-rockchip-rk3588-next.config`，仅合并 `config/kernel.fragment` 中的 3 项（`CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ=y`、`CONFIG_DEVFREQ_GOV_PERFORMANCE=y`、`CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y`），写入 `userpatches/<LINUXCONFIG>.config` | 否 |
 | **DDR 参数** | 构建出 `.img` 后，`scripts/patch_ddr_image.py` 调用官方 `ddrbin_tool.py` 修改 `idbloader` 内 DDR blob 的 `lp5_freq=2750`、`lp5_f1_freq_mhz=528`、`lp5_f2_freq_mhz=1068`、`lp5_f3_freq_mhz=1560`，其余参数保持不变；随后重算 RKNS 各段 SHA256 与头部哈希并写回扇区 64（`0x8000`） | 纯后处理，不修改 blob 代码 |
@@ -142,8 +142,8 @@ python3 /path/to/opi5max-memperf/scripts/verify_built_image.py /path/to/output/i
 - **只保留最新 2 份 Release**：发布成功后运行 `scripts/prune_releases.py --keep 2 --keep-tag <本次tag>`，按创建时间仅保留最新 2 份已发布且 tag 以 `memperf-` 开头的 Release，删除更旧的 Release 及其附件以释放存储空间。删除时不加 `--cleanup-tag`（保留 git tag 与提交历史），不触碰 draft Release 或非 `memperf-` 前缀的 Release，且强制保留本次刚发布的 Release。
 - **Actions Artifacts 不占大空间**：只上传 `provenance.json`、各校验 JSON 报告与 `.img.sha256`（保留 7 天），不上传原始大镜像。
 - **默认语言环境配置**：`config-default.conf` 显式设置 `DEST_LANG="en_US.UTF-8"`（上游 resolute GNOME 桌面会在此基础上自动生成 `en_US.UTF-8` 与 `zh_CN.UTF-8` 两种语言环境）。上游 `configuration.sh` 未给 `DEST_LANG` 设兜底默认值，若使用自定义 `config-default.conf` 时留空，会导致 `locale-gen` 在 QEMU 下生成全部系统语言环境、构建耗时激增。
-- **构建缓存**：workflow 使用 `actions/cache@v4`（`save-always: true`）缓存交叉编译 `ccache`（`/var/tmp/opi5max-memperf-ccache`，上限 3 GB）和上游原生 rootfs/Snap seed 缓存（`external/cache/rootfs`，命中相同包哈希时直接解包跳过桌面 chroot 安装；旧 `.tar.lz4` 只保留最新 2 个以控制缓存体积）。
-- **Runner 资源约束**：workflow 前置步骤会清理 runner 预装的 Android SDK、dotnet、GHC、CodeQL 等非构建必需组件以腾出磁盘；job 超时设为 360 分钟（GitHub 托管 runner 的 `timeout-minutes` 上限即为 360 分钟）。x86_64 runner 通过 QEMU 交叉构建 arm64 GNOME 桌面根文件系统，冷缓存完整构建通常需约 3–5 小时；命中 rootfs 或 ccache 缓存后耗时会明显缩短。
+- **两阶段构建与显式缓存**：CI 先执行 Stage 1（`build_upstream.sh --build-opt rootfs`，对应上游 `BUILD_OPT=rootfs` + `ROOT_FS_CREATE_ONLY=yes`），只构建根文件系统并生成上游原生 `.tar.lz4` 缓存包（含 GNOME 桌面包与 Snap seed）；成功后**立即通过 `actions/cache/save@v4` 显式写入 GitHub Actions Cache**（不依赖 job 成功后的 post 步骤，后续任何步骤失败也不会丢失这份已生成的根文件系统缓存）。随后 Stage 2（`--build-opt image`）重新编译内核与 U-Boot（配合 `/var/tmp/opi5max-memperf-ccache` 的 ccache），并通过 `actions/cache/restore@v4` 命中的 `.tar.lz4` 直接解包根文件系统跳过整套 QEMU 桌面安装，完成本地 deb 安装、镜像组装、DDR 参数写入和只读校验。Stage 2 成功后显式保存 ccache（上限 3 GB）。
+- **Runner 资源约束**：workflow 前置步骤会清理 runner 预装的 Android SDK、dotnet、GHC、CodeQL 等非构建必需组件以腾出磁盘；job 超时设为 360 分钟（GitHub 托管 runner 的 `timeout-minutes` 上限即为 360 分钟）。x86_64 runner 通过 QEMU 交叉构建 arm64 GNOME 桌面根文件系统，首次无 rootfs 缓存的完整构建通常在约 4.5 小时内；命中 rootfs 缓存后后续构建只需约 1.5–2.5 小时。
 
 ### 4.4 上游 `orangepi-build` 变动时自动触发（不使用 GitHub 定时器）
 

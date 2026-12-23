@@ -203,7 +203,8 @@ def main() -> int:
             'BRANCH="next"; KERNELBRANCH="branch:orange-pi-7.3"; '
             f'UBOOT_TARGET_MAP="{stub_map}"; '
             'source "$1"; '
-            'printf "%s\\n%s\\n%s\\n" "$UBOOT_TARGET_MAP" "$KERNELBRANCH" "$BL31_PATH"'
+            'child_bl31=$(bash -c "printf %s \\"$BL31\\"") || true; '
+            'printf "%s\\n%s\\n%s\\n%s\\n" "$UBOOT_TARGET_MAP" "$KERNELBRANCH" "$BL31_PATH" "$child_bl31"'
         )
         r = run([bash_bin, "-c", test_script, "_", str(lib_path)])
         lines_out = r.stdout.splitlines()
@@ -212,7 +213,10 @@ def main() -> int:
         assert lines_out[0] == expected_map, f"UBOOT_TARGET_MAP substitution mismatch:\n got: {lines_out[0]}\n exp: {expected_map}"
         assert lines_out[1] == expected_kb, f"KERNELBRANCH mismatch: got {lines_out[1]} expected {expected_kb}"
         assert lines_out[2] == bl31_posix, f"BL31_PATH mismatch: {lines_out[2]}"
-        print("[self-test] lib.config UBOOT_TARGET_MAP BL31 replacement + KERNELBRANCH override verified in bash")
+        assert len(lines_out) >= 4 and lines_out[3] == bl31_posix, (
+            f"BL31 not exported to child processes (decode_bl31.py reads env BL31): got {lines_out[3:]!r}"
+        )
+        print("[self-test] lib.config BL31 env export, UBOOT_TARGET_MAP replacement, KERNELBRANCH verified in bash")
 
     # 4. config-default.conf AND config-example.conf (prevent build.sh from replacing config-default.conf via ln -fs)
     conf_template = (repo_root / "overlay/config-default.conf.template").read_text(encoding="utf-8")

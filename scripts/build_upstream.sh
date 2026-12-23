@@ -22,6 +22,7 @@ DIST_DIR=""
 OB_REF="next"
 RELEASE="resolute"
 IMAGE_VARIANT="desktop"
+BUILD_OPT="image"
 DDR_MODE="2750"
 PIN_UPSTREAM="no"
 PROXY=""
@@ -39,6 +40,7 @@ Usage: sudo bash scripts/build_upstream.sh [options]
   --ob-ref REF             orangepi-build branch or commit SHA (default: next)
   --release NAME           resolute | trixie (default: resolute)
   --image-variant NAME     desktop | server | minimal (default: desktop)
+  --build-opt MODE         image (full image, default) | rootfs (build rootfs .tar.lz4 cache only and exit 0)
   --ddr MODE               2750 (official highest LPDDR5 profile, default) | stock
   --pin-upstream yes|no    yes = also pin kernel source to manifest orangepi_kernel.pinned_ref (default: no = track branch HEAD)
   --proxy URL              Optional HTTP(S) proxy for upstream fetches (default: empty = direct)
@@ -56,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     --ob-ref) OB_REF="$2"; shift 2 ;;
     --release) RELEASE="$2"; shift 2 ;;
     --image-variant) IMAGE_VARIANT="$2"; shift 2 ;;
+    --build-opt) BUILD_OPT="$2"; shift 2 ;;
     --ddr) DDR_MODE="$2"; shift 2 ;;
     --pin-upstream) PIN_UPSTREAM="$2"; shift 2 ;;
     --proxy) PROXY="$2"; shift 2 ;;
@@ -88,6 +91,10 @@ for p in "${REPO_ROOT}" "${WORK_DIR}" "${DIST_DIR}"; do
     exit 1
   fi
 done
+if [[ "${BUILD_OPT}" != "image" && "${BUILD_OPT}" != "rootfs" ]]; then
+  echo "Invalid --build-opt value: ${BUILD_OPT} (expected image or rootfs)" >&2
+  exit 2
+fi
 if [[ "${WORK_DIR}" == /mnt/* ]]; then
   echo "WARNING: WORK_DIR=${WORK_DIR} is on DrvFS (/mnt/...). Kernel/rootfs builds on DrvFS are very slow and can fail on chown/mknod/chroot." >&2
   echo "         Use WSL native ext4 path like /root/opi5memperf-work or /var/tmp/opi5max-memperf-work instead." >&2
@@ -171,6 +178,11 @@ elif [[ "${IMAGE_VARIANT}" == "minimal" ]]; then
   BUILD_MINIMAL="yes"
 fi
 
+BUILD_OPT_ARGS=("BUILD_OPT=${BUILD_OPT}")
+if [[ "${BUILD_OPT}" == "rootfs" ]]; then
+  BUILD_OPT_ARGS+=("ROOT_FS_CREATE_ONLY=yes")
+fi
+
 MARKER="${WORK_DIR}/.build_start_$(date +%s)"
 touch "${MARKER}"
 BUILD_LOG="${DIST_DIR}/orangepi-build.log"
@@ -183,7 +195,7 @@ START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     "USERPATCHES_PATH=${OB_DIR}/userpatches" \
     "BOARD=orangepi5max" \
     "BRANCH=next" \
-    "BUILD_OPT=image" \
+    "${BUILD_OPT_ARGS[@]}" \
     "RELEASE=${RELEASE}" \
     "DEST_LANG=en_US.UTF-8" \
     "BUILD_DESKTOP=${BUILD_DESKTOP}" \
@@ -199,6 +211,12 @@ START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     "DESKTOP_APPGROUPS_SELECTED=" \
     "USE_CCACHE=yes"
 ) 2>&1 | tee "${BUILD_LOG}"
+
+if [[ "${BUILD_OPT}" == "rootfs" ]]; then
+  echo "=== Rootfs cache stage finished cleanly (BUILD_OPT=rootfs, ROOT_FS_CREATE_ONLY=yes) ==="
+  ls -lh "${OB_DIR}/external/cache/rootfs/"
+  exit 0
+fi
 
 echo "=== [6/7] Locate produced .img and apply DDR post-processing ==="
 mapfile -t IMG_CANDIDATES < <(find "${OB_DIR}" -type f -name "*.img" -path "*/output/images/*" -newer "${MARKER}" ! -name "*_memperf*" | sort)

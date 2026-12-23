@@ -70,7 +70,7 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 - 入口地址 `e_entry = 0x60000`；
 - 3 个非空 `PT_LOAD` 段：`0x60000`（文件大小 `0x246cc`，最大段）、`0xf0000`（`0x6000`，`.ddr_m0_bin`）、`0xff100000`（`0x9000`，PMU SRAM 代码段）。
 
-上游 U-Boot 的 `decode_bl31.py` 直接读取 `BL31=` 指定的 ELF，把各 `PT_LOAD` 段拆出并按大小降序生成 `atf-1..3` 节点和 `u-boot.its`，再由 `mkimage` 打包成 `u-boot.itb`。因此本项目通过 `userpatches/lib.config` 替换 `BL31_PATH` 与 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数即可原生替换 BL31，无需手动重打包 FIT。
+上游 U-Boot 的 `decode_bl31.py` 读取环境变量 `BL31`（`os.environ`）指定的 ELF，把各 `PT_LOAD` 段拆出并按大小降序生成 `atf-1..3` 节点和 `u-boot.its`，再由 `mkimage` 打包成 `u-boot.itb`。因此本项目通过 `userpatches/lib.config` 同时导出 `BL31` / `BL31_PATH` 并替换 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数即可原生替换 BL31，无需手动重打包 FIT。
 
 ### 3.3 内核侧缺失项与平台固定设计参数
 
@@ -174,13 +174,13 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 |---|---|
 | `userpatches/<LINUXCONFIG>.config` | 上游 `external/config/kernel/<LINUXCONFIG>.config` 合并 `config/kernel.fragment` 后的完整配置 |
 | `userpatches/kernel/<KERNELPATCHDIR>/*.patch` | 复制 `patches/kernel/*.patch`（清理上次本工具记录但已删除的旧补丁） |
-| `userpatches/lib.config` | 由 `overlay/lib.config.template` 渲染：设置 `BL31_PATH`、替换 `UBOOT_TARGET_MAP` 的 `BL31=` 项，固定模式下设置 `KERNELBRANCH="commit:<sha>"` |
+| `userpatches/lib.config` | 由 `overlay/lib.config.template` 渲染：设置并导出 `BL31_PATH` 与 `BL31`、替换 `UBOOT_TARGET_MAP` 的 `BL31=` 项，固定模式下设置 `KERNELBRANCH="commit:<sha>"` |
 | `userpatches/config-default.conf` | 非交互默认参数（`BOARD`、`BRANCH`、`BUILD_DESKTOP`、`BUILD_MINIMAL`、`EXIT_PATCHING_ERROR=yes`、`DEST_LANG="en_US.UTF-8"` 等） |
 | `userpatches/config-example.conf` | 与 `config-default.conf` 内容相同，防止上游 `build.sh` 自动创建 `ln -fs config-example.conf userpatches/config-default.conf` 符号链接覆盖我们的配置 |
 | `userpatches/.opi5max-memperf-applied.json` | 记录本次写入的文件列表与 SHA256，便于重复执行时清理过期补丁 |
 | `.ignore_changes`（检出根目录，未跟踪） | 存在时上游 `update_src()` 跳过自动 `git pull`/`git checkout`，保证构建 checkout 不被上游脚本重置 |
 
-上游加载顺序保证 `lib.config` 在家族配置和 `prepare_boot_configuration()` **之后**被 source，因此此时 `UBOOT_TARGET_MAP` 已包含默认 `BL31=...` 字符串。`lib.config` 模板只替换以 `BL31=` 开头的首个字段并完整保留后续字段（如 `spl/... u-boot.itb;;idbloader.img u-boot.itb rkspi_loader.img` 后缀），`apply_overlay.py` 内置 bash 断言测试该替换逻辑。
+上游加载顺序保证 `lib.config` 在家族配置和 `prepare_boot_configuration()` **之后**被 source，因此此时 `UBOOT_TARGET_MAP` 已包含默认 `BL31=...` 字符串。`lib.config` 模板只替换以 `BL31=` 开头的首个字段并完整保留后续字段（如 `spl/... u-boot.itb;;idbloader.img u-boot.itb rkspi_loader.img` 后缀）。同时 `lib.config` 会 `export BL31` 环境变量：上游 U-Boot 的 `decode_bl31.py` 通过 `os.environ` 读取 `BL31` 来拆出 `PT_LOAD` 段写入 `atf-*` 节点，而上游第一次 `make $BOOTCONFIG`（不带 `BL31=` make 参数）就会生成 `u-boot.its` 并打包 `u-boot.itb`，不导出 `BL31` 环境变量会导致 `u-boot.itb` 缺少 `atf` 节点。`apply_overlay.py` 内置 bash 断言同时检查 `UBOOT_TARGET_MAP` 替换、`BL31_PATH` 和子进程环境中的 `BL31` 变量。
 
 ### 5.2 构建入口与后处理步骤
 
@@ -192,6 +192,8 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 5. 执行上游 `./build.sh`：`EXIT_PATCHING_ERROR=yes` 保证任何内核补丁打不上都会立即报错退出，不会产出漏补丁的镜像；`COMPRESS_OUTPUTIMAGE=no` 输出原始 `.img`；显式传入 `DEST_LANG=en_US.UTF-8`。上游 `debootstrap.sh` 的 `create_rootfs_cache` 对 resolute GNOME 使用 `target_locales=("$DEST_LANG", "zh_CN.UTF-8")` 调用 `locale-gen "${target_locales[@]}"`，而 `locale-gen` 只要第一个参数为空串就会转入无参数分支去生成 `/var/lib/locales/supported.d/` 与 `/etc/locale.gen` 的全部语言环境（约 480 个），在 QEMU arm64 模拟下单线程生成需数小时。因此模板和 CLI 都固定非空 `DEST_LANG`，只生成这 2 种语言环境。内核源码与工具链均由上游 `orangepi-build` 自己拉取管理。
 6. 找到本次构建生成的 `.img`，移动到 `dist/<原名>_memperf.img`（跨文件系统时自动回退稀疏拷贝）。当 `--ddr 2750` 时运行 `patch_ddr_image.py` 写入 `config/ddr-2750.params`；当 `--ddr stock` 时运行 `patch_ddr_image.py --stock` 仅记录原参数并生成 SHA256，不改 DDR 频率参数。
 7. 运行 `verify_built_image.py` 做只读成品校验并生成 `provenance.json`。
+
+CI 的 `build-image.yml` 使用 `--build-opt rootfs` 分两阶段调用该脚本：第一阶段 `./build.sh` 带上游 `BUILD_OPT=rootfs ROOT_FS_CREATE_ONLY=yes`（注意上游 `ROOT_FS_CREATE_ONLY` 只在交互菜单分支自动设置，CLI 需显式传入），在生成完整 `.tar.lz4` 根文件系统缓存包后立即退出，随后 workflow 用 `actions/cache/save@v4` 显式保存缓存；第二阶段 `--build-opt image`（默认行为，本地构建不变）在上游原生缓存命中时直接解包根文件系统并完成编译、打包、DDR 参数后处理与校验。
 
 ### 5.3 RKNS 参数后处理与哈希重算（`scripts/ddr_rkns.py`）
 

@@ -11,6 +11,8 @@ if [[ -n "${MEMPERF_BL31_ELF}" ]]; then
         exit 1
     fi
     export BL31_PATH="${MEMPERF_BL31_ELF}"
+    # Rockchip U-Boot decode_bl31.py reads BL31 from the process environment.
+    export BL31="${MEMPERF_BL31_ELF}"
     case "${UBOOT_TARGET_MAP}" in
         BL31=*)
             if [[ "${UBOOT_TARGET_MAP}" == *" "* ]]; then
