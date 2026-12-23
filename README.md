@@ -236,14 +236,17 @@ python3 /path/to/本仓库/scripts/verify_built_image.py /path/to/output/images/
 
 ### 8.2 想尽可能逼近理论极限（43.78 GB/s），有办法吗？
 
-简短结论：**靠用户态通用调优，无法把“拷贝带宽”推到 43.78 GB/s，但已经把大部分能轻松拿的性能拿到手了；再往上突破要靠有风险的底层控制器/总线时钟实验。**
+经过硬件性能计数器（内核自带 `rockchip_ddr` PMU，直接读取 DRAM 读/写精确字节数）交叉验证后的结论：在官方 DDR 2750 档（实锁 2736 MHz）和官方电压下，**DRAM 引脚上的持续纯读上限约 26 GB/s、纯写约 27.6 GB/s、混合拷贝双向总流量约 27.9 GB/s（对应拷贝速率 ~14.1 GB/s）**。这是内存控制器/DSU 通路的物理吞吐上限（约为 43.78 GB/s 引脚理论线的 ~60–64%），换指令流、软件预取或“攒批”都推不破，也不存在额外的 SLC 缓存驱动可补（RK3588 只有 DSU 3 MB L3）。
 
-- 实测**纯写 1 个 A76 大核就封顶在 ~29.1 GB/s**（`memset` 29.95 GB/s）、**纯读 2–4 个 A76 封顶 ~26.8 GB/s**、**混合/非临时拷贝双向总流量最高 ~28 GB/s（2×A76 非临时拷贝最佳，折合拷贝速率 ~14 GB/s）**。8 核全开混入 A55 小核反而掉到 ~24 GB/s；THP 和 IRQ 绑小核实测基本无收益。这说明 ~29–30 GB/s 是当前控制器/写路径吞吐上限，而不是 CPU 核不够。
-- **立即可做的零风险做法**：DMC/CPU governor 用 `performance`、内存线程**只绑 2–4 个 A76 大核（CPU 4–7）**（拷贝优先试 2 核）、代码用 **`ldnp`/`stnp` 非临时访存指令**。NPU 要满血就开机后切 `performance` 到 1.0 GHz。
-- **还能往上探但有硬死机风险的方向（未放进默认镜像）**：
-  1. **MSCH 内存调度器读延迟（`SET_MSCH_RL = 0x0a`）与 NoC `qos@` 优先级/未决事务深度调优**：有机会改善混合读写争抢和读带宽；写错 QoS 会总线互锁需硬重启，适合做成默认关闭的调试模块逐项小步试（绝不走 `/dev/mem`）。
-  2. **DSU 总线时钟 `sclk_dsu` 提频**：现在 `aclkm_dsu` 被固定 `/2` 卡在 **594 MHz**（`sclk_dsu` = 1188 MHz GPLL），若 TF-A 的 DSU PVTPLL 路径在确认电压足够的前提下能把 `sclk_dsu` 提到 ~1400 MHz，`aclkm_dsu` 就能升到 ~700 MHz，直接抬高 A76 到内存总线的门户带宽；但升频不当会**立刻卡死 CPU 簇需硬重启**。
-  3. **继续超 DDR 频率**：不推荐。2750 已是官方最高档，3200 已实测死机。
+**但这轮实测找到了三个安全且收益很大的实际提升点（零硬件超频风险）：**
+1. **CPU governor 对“突发内存负载”影响巨大（默认 `ondemand` 会拖慢 45%–60%）**：持续满载跑分下 `ondemand` 与 `performance` 完全一样（都升到 2.4 GHz，`C copy backwards` 都是 ~12.43 GB/s）；但对于**停顿后突发的内存访问**，默认 `ondemand` 下 4 个大核读带宽只有 **~16 GB/s**，设为 `performance` 后达到 **25.3 GB/s（+60%）**，单核突发从 13.2 提升到 **~19 GB/s（+45%）**。本板分三个 cpufreq policy（`policy0` CPU0–3、`policy4` CPU4–5、`policy6` CPU6–7）：**只把 `policy0` 设为 `performance`（大核保持 `ondemand`）就能拿到 4 核突发 24.7 GB/s**（指向 DSU 一致性互联电源状态耦合小核簇固件调频域）。`schedutil` 对内存突发基本无效。跑延迟敏感任务时临时设置、跑完恢复 `ondemand` 即可，零风险：
+   ```bash
+   for p in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo performance | sudo tee "$p" >/dev/null; done
+   ```
+2. **缓存分块（Tiling）能把有效带宽推到 40+ GB/s/核（比 DRAM 高得多）**：本板每个 A76 有 **512 KB 私有 L2**（共享 L3 为 3 MB）。实测工作集为 384 KB（装进私有 L2）时普通 `ldp` 读到 **42.11 GB/s**（而非临时 `ldnp` 只有 25.71 GB/s——**L2 能装下的数据不要用 `ldnp`**）；64 KB 在 L1 内更是 **>111 GB/s**。把算法分块到每核 **≤384 KB** 并用普通 `ldp`/`memcpy`，4 个 A76 并行处理各自 L2 数据的聚合有效带宽远超 DRAM 物理上限。
+3. **纯 DRAM 流式读取加软件预取 `prfm`**：单核 `prfm pldl1keep`（提前 512–1024B）把硬件实测 DRAM 读流量从 **15.43 提升到 17.82 GB/s（+15.5%）**；纯读/拷贝只用 **2–4 个绑核在 CPU 4–7 的线程**即可吃满 DRAM 通路（2 线程 `libc memcpy` 就有 14.10 GB/s 拷贝速率，glibc 已内置非临时存储优化，与手搓 NT 汇编只差 0.4%）。NPU 满血按原镜像 devfreq 切 `performance`（1 GHz）即可。
+
+**为什么不再推荐盲试 MSCH/NoC QoS/DSU 时钟写入（源码核查后修正早期假设）**：瑞芯微官方 BSP 里 `SET_MSCH_RL` 只挂在 rk3399/rk3528 上给显示 VOP 防欠载用，并非 RK3588 CPU 带宽参数；7.3 中 `qos@` 节点是 `syscon` 且无驱动绑定，`CONFIG_INTERCONNECT` 的 summary 表为空；而 `sclk_dsu` 下挂着 `tsclk_dsu`/`cntclk_dsu` 定时器时钟，盲改会引起总线死锁或系统时间漂移。为遵守安全前提，本镜像与实验均**不做这类底层寄存器盲写**。
 
 完整数据表、Little's Law 单核 MSHR 解释和风险评估详见 **[`docs/PUSHING_LIMITS.md`](docs/PUSHING_LIMITS.md)**。
 
@@ -263,9 +266,9 @@ python3 /path/to/本仓库/scripts/verify_built_image.py /path/to/output/images/
 - 自测过程中抓出并修掉的实际 bug 包括：`UBOOT_TARGET_MAP` 替换里的贪婪 glob 吞后缀、`set -o pipefail` 下无新增文件补丁的 `lsdiff|grep` 空结果误退出、`--ddr-expected` 未参与比较、分卷两位补零在超过 99 卷时字典序乱序。这些修复现在都有自测或负例用例覆盖。
 - 两个 GitHub Actions workflow 的 YAML 结构解析、所有 `run:` bash 片段 `bash -n`、内嵌 Python 编译检查全部通过；`build.py` 的 Windows → WSL 启动脚本生成与 `bash -n` 验证通过。
 
-**尚未在 GitHub 托管 runner 上完整跑过一轮（或尚未从头完整构建）：**
-- 重构后的 `scripts/build_upstream.sh` 把上述已分别验证过的上游步骤串成一条全自动流水线，但**尚未从 `git clone` 到产出 9 GB 完整镜像做一次 2–4 小时的无干预全流程实跑**（此前在板上运行验证的镜像，是用同一套内核补丁、同一份官方 BL31 ELF、同一个 `ddr_rkns.py` DDR 2750 后处理逻辑通过手工步骤构建并真机刷写验证的，组件和参数完全一致）。
-- `build-image.yml` 在 GitHub 托管 `ubuntu-24.04` runner 上的**首次实际完整运行**尚未执行。workflow 已加入磁盘清理、`EXIT_PATCHING_ERROR=yes`、非交互 `config-default.conf`、2 GiB 分卷等防护，但首次触发仍可能遇到上游 `orangepi-build` 自身的 hostdeps 安装或 runner 磁盘/时长限制问题——届时按 Actions 日志与 `orangepi-build.log` 调整即可（`check-patches.yml` 不依赖长时整机构建，可先行验证上游兼容层）。
+**GitHub Actions 实际运行状态：**
+- **`check-patches.yml` 已在 GitHub 托管 `ubuntu-24.04` runner 上真实跑通（首次运行即 `success`）**：从上游拉取最新 `orangepi-build`（`ac0392d9`）与最新 `linux-orangepi` `orange-pi-7.3` 源码（commit `1859415f`，7.3.8），完成瑞芯微官方源码协议核对、零 tracked 修改 `apply_overlay`、上游 `lsdiff`/`patch` 管道打补丁、`olddefconfig` 四键断言、`rockchip_dmc.o` 与 `rk3588-orangepi-5-max.dtb` 交叉编译及 `dtc` 检查，全部通过。
+- **`build-image.yml`（完整整机镜像长时全量编译流水线）**：`build_upstream.sh` 串起的各个核心步骤（同一套内核补丁、同一份官方 BL31 ELF、同一个 `ddr_rkns.py` DDR 2750 后处理逻辑）此前已在手工构建并真机刷写的镜像中全部验证过；完整 `./build.sh` 在 GitHub 免费 runner 上耗时长（也受 runner 磁盘与 6 小时上限约束），可在仓库 Actions 页面查看每次完整构建运行的状态与最终产物。
 
 ---
 

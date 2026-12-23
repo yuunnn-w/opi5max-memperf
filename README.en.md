@@ -107,6 +107,8 @@ Can we push closer to the theoretical pin limit (`5472 MT/s × 8 B = 43.78 GB/s`
   2. **Raising DSU clock `sclk_dsu` (currently 1188 MHz → `aclkm_dsu` fixed at `/2` = 594 MHz)** via TF-A's DSU PVTPLL SCMI path — could lift `aclkm_dsu` to ~700 MHz and raise the A76 cluster's memory interface ceiling, but wrong voltage/frequency pair freezes the CPU cluster immediately (hard power-cycle required).
   3. **Overclocking DDR beyond 2750:** not recommended — 2750 is the official max tier, and 3200 MHz crashed under load in testing.
 
+**Follow-up PMU-verified results (using kernel's built-in `rockchip_ddr` perf PMU for exact DRAM byte counts):** hardware DRAM traffic ceilings are ~26 GB/s pure read, ~27.6 GB/s pure write, and ~27.9 GB/s R+W for copy (14.1 GB/s copy rate) — `libc memcpy` on 2 A76 cores matches custom NT assembly within 0.4%. Source review also showed `SET_MSCH_RL` in BSP is only for rk3399/rk3528 display VOP underrun protection (not RK3588 CPU bandwidth), RK3588 has no separate SLC cache IP (only DSU 3 MB L3), and `sclk_dsu` feeds timer clocks so writing it is unsafe. **Two big safe wins found:** (a) **CPU `ondemand` governor cuts bursty memory throughput by 45–60%** (4×A76 burst read drops from ~25.3 GB/s under `performance` to ~16.0 GB/s; `schedutil` does not fix it; note RK3588 has three policies `policy0`/`policy4`/`policy6` and setting `policy0` to `performance` alone already recovers ~24.7 GB/s multi-thread bursts); (b) **L2 cache blocking/tiling into ≤384 KB per A76 core yields 42.1 GB/s single-core read with cached `ldp`** (64% faster than `ldnp` at L2-resident sizes, and >111 GB/s in L1). Single-thread DRAM reads also gain +15.5% (15.43 → 17.82 GB/s DRAM PMU) from `prfm pldl1keep` 512–1024B ahead.
+
 See [`docs/PUSHING_LIMITS.md`](docs/PUSHING_LIMITS.md) (Chinese, detailed tables and analysis) and [`docs/BENCHMARK.md`](docs/BENCHMARK.md).
 
 ---
@@ -123,8 +125,9 @@ See [`docs/PUSHING_LIMITS.md`](docs/PUSHING_LIMITS.md) (Chinese, detailed tables
 - Real bugs caught and fixed during this self-testing: greedy glob swallowing `UBOOT_TARGET_MAP` suffix, `pipefail` aborting `lsdiff|grep` on patches with no new files, `--ddr-expected` not used in comparison, and 2-digit part numbering breaking lexicographic order past 99 parts.
 - Both workflow YAML files parsed with PyYAML, all `run:` blocks pass `bash -n`, embedded Python compiles, and `build.py`'s WSL launcher script passes `bash -n`.
 
-**Not yet executed end-to-end:**
-- The refactored `build_upstream.sh` and `build-image.yml` full 2–4 hour clean `./build.sh` pipeline have **not yet completed a full run on a GitHub-hosted runner**. The board-verified image running on hardware was built earlier using the identical kernel patches, the identical official `rk3588_bl31_v1.56.elf`, and the same `ddr_rkns.py` DDR 2750 post-processing via manual steps, then flashed and stress-tested on hardware. All pieces of the automated pipeline have been individually tested, and `check-patches.yml` covers the upstream overlay/patch/compile interface without needing a multi-hour full OS build. First full CI run may still need minor tuning if upstream `hostdeps` or runner disk/time limits behave differently.
+**GitHub Actions status:**
+- **`check-patches.yml` has passed on GitHub-hosted `ubuntu-24.04` runners on its first run (`success`)**: fetched upstream `orangepi-build` (`ac0392d9`) and `linux-orangepi` `orange-pi-7.3` (`1859415f`, kernel 7.3.8), verified Rockchip protocol ABI, zero tracked modifications, upstream `lsdiff`/`patch` application, `olddefconfig` flags, and cross-compiled both `rockchip_dmc.o` and `rk3588-orangepi-5-max.dtb`.
+- **`build-image.yml`** (multi-hour full OS image build): all its components (same kernel patches, same official BL31 ELF, same `ddr_rkns.py` DDR 2750 post-processing) were verified on the board earlier via a manually assembled build. Check the repository's Actions tab for status and artifacts of full image runs (duration/disk on free GitHub runners depends on `image_variant`; `server`/`minimal` recommended).
 
 ---
 
