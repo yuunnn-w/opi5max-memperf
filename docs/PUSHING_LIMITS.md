@@ -249,6 +249,7 @@
   for p in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo ondemand | sudo tee "$p" >/dev/null; done
   ```
   若只关心 4 大核并发吞吐且想稍微省一点大核空载电，仅设 `policy0` 为 `performance` 就能拿到 ~24.7 GB/s 的 4 核突发带宽。以上均为标准内核 cpufreq sysfs 接口，**热切换、零风险、随时可恢复**，本项目未强制把它做成开机永久修改（留给用户按负载场景选择）。
+  也可以用仓库自带的包装脚本自动临时切换并在退出/中断时恢复（无需手动恢复）：`sudo bash bench/run_with_perf.sh --cpus 4-7 -- <你的程序>`（已在真机验证命令内为 `performance`、退出后恢复 `ondemand`）。
 
 ### 7.5 比 DRAM 更大的真实带宽池：把算法工作集装进 L2/L3 缓存（缓存分块 Tiling）
 

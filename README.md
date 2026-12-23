@@ -243,6 +243,10 @@ python3 /path/to/本仓库/scripts/verify_built_image.py /path/to/output/images/
    ```bash
    for p in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo performance | sudo tee "$p" >/dev/null; done
    ```
+   仓库也附带了一个开箱即用的板端包装脚本 `bench/run_with_perf.sh`（运行命令时临时切 `performance`，命令退出或中断自动恢复原 governor，无需手动记恢复命令）：
+   ```bash
+   sudo bash bench/run_with_perf.sh --cpus 4-7 -- <你的内存敏感程序> [参数...]
+   ```
 2. **缓存分块（Tiling）能把有效带宽推到 40+ GB/s/核（比 DRAM 高得多）**：本板每个 A76 有 **512 KB 私有 L2**（共享 L3 为 3 MB）。实测工作集为 384 KB（装进私有 L2）时普通 `ldp` 读到 **42.11 GB/s**（而非临时 `ldnp` 只有 25.71 GB/s——**L2 能装下的数据不要用 `ldnp`**）；64 KB 在 L1 内更是 **>111 GB/s**。把算法分块到每核 **≤384 KB** 并用普通 `ldp`/`memcpy`，4 个 A76 并行处理各自 L2 数据的聚合有效带宽远超 DRAM 物理上限。
 3. **纯 DRAM 流式读取加软件预取 `prfm`**：单核 `prfm pldl1keep`（提前 512–1024B）把硬件实测 DRAM 读流量从 **15.43 提升到 17.82 GB/s（+15.5%）**；纯读/拷贝只用 **2–4 个绑核在 CPU 4–7 的线程**即可吃满 DRAM 通路（2 线程 `libc memcpy` 就有 14.10 GB/s 拷贝速率，glibc 已内置非临时存储优化，与手搓 NT 汇编只差 0.4%）。NPU 满血按原镜像 devfreq 切 `performance`（1 GHz）即可。
 
