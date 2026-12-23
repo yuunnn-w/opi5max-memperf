@@ -3,7 +3,7 @@
 
 - On Linux (native or inside WSL): runs scripts/build_upstream.sh directly (must be root).
 - On Windows: runs the build inside WSL (`Ubuntu` by default):
-  * Never puts the Chinese repository path into bash strings or wsl.exe arguments.
+  * Stages project files into an ASCII directory so non-ASCII repo paths are not passed to bash or wsl.exe.
   * Stages a clean ASCII copy of the repo scripts/config/patches/overlay/manifest into an ASCII staging dir.
   * Copies that small repo snapshot into WSL native ext4 (/root/opi5memperf-src) for the build, and uses a
     WSL native ext4 work-dir for orangepi-build compilation (DrvFS /mnt/... is unsuitable for chroot/mknod).
@@ -11,7 +11,7 @@
     does not need an extra cross-filesystem copy at the end.
 
 Example (Windows):
-  C:/ProgramData/anaconda3/python scripts/build.py --proxy http://127.0.0.1:7890 --release resolute --image-variant server
+  python scripts/build.py --release resolute --image-variant desktop
 """
 
 from __future__ import annotations

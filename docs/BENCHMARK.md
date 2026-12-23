@@ -1,121 +1,152 @@
-# 内存与 NPU 基准测试方法、口径换算与 A/B 记录表
+# 内存带宽测试方法与实测数据
 
-## 1. 为什么不能直接拿“43.78 GB/s”做 CPU 跑分目标
-
-在官方最高 DDR 参数（`lp5_freq=2750`）下：
-
-- LPDDR5 WCK = **2736 MHz**（DDR PLL 步进取整后的实际锁点），等效数据传输率 **5472 MT/s**。
-- 物理总线宽度 = 4 通道 × 16-bit = **64-bit = 8 Byte**。
-- **引脚理论峰值带宽** = `5472 × 8 = 43776 MB/s ≈ 43.78 GB/s`（十进制；按 GiB 算为 `40.77 GiB/s`）。
-
-这是 **DQ 数据线每秒能打出的理论位数**，不含控制器刷新（tREFI）、总线 turnaround（读↔写切换总线方向转换）、行激活冲突、ECC/ODT、NoC 仲裁和 CPU 缓存/预取限制。**没有任何 CPU `memcpy` 或读写在真实 SoC 上能持续跑满 100% 引脚峰值**。业界衡量是否发挥内存系统性能，通常拿 SkatterBencher 这类官方 BSP 平台实测曲线做参照（2736 MHz 时 `C copy backwards` 约 15.7 GB/s，折算双向 DRAM 流量约 31 GB/s，相当于引脚峰值的 ~70%）。
+本文说明测试口径、复现步骤与本项目修补方案的实测数据。所有测试在 Orange Pi 5 Max（16 GB LPDDR5，64-bit 总线）上完成，镜像整片烧录到 eMMC，未做任何超出官方规格的 DDR 超频。
 
 ---
 
-## 2. 测试口径与换算关系（务必统一，否则数字会差一倍）
+## 1. 测试条件与一致性要求
 
-1. **tinymembench 的 `copy` 类指标**（如 `C copy backwards`、`standard memcpy`）：
-   官方源码输出说明：“show how many bytes can be copied per second (**adding together read and written bytes would have provided twice higher numbers**)”。
-   - 报告值 = **每秒拷贝的字节数**（例如 `9526 MB/s` = 9.53 GB/s 拷贝）。
-   - 换算到 DRAM 总线读+写总流量：`DRAM R+W (GB/s) ≈ 拷贝值 × 2`（未扣除缓存命中部分；测试缓冲区远大于 L1/L2/3MB L3 缓存时近似成立）。
-2. **`bw_stress` / `bw_clean` 与 DFI 硬件计数**：
-   - 纯读测试的 DRAM 读流量直接就是读带宽（理想情况下写为 0，若有缓存写回应扣除少量写流量）。
-   - 纯写测试若使用非临时（non-temporal）写指令绕过 cache 直接写内存，DRAM 写带宽接近引脚写效率；普通 cached 写还伴随 cache line 分配（read-for-ownership，除非用 full-line 写/非临时写优化），所以 `C fill` 等纯写报告值和 DRAM 实际写流量口径要看是否非临时写。
-   - 项目测试报告同时给出 **软件指标（如 `C copy backwards` MB/s）** 和 **多核持续吞吐（GB/s）**，不混用单位。
+1. **整片刷机**：DDR blob（`idbloader`）与 BL31（U-Boot FIT）位于镜像前 30 MiB、rootfs 分区之外，验证固件参数变更必须整片烧录，只替换运行中系统的 `/boot` 不会生效。
+2. **核对运行状态**：每次测试前记录内核版本、DMC governor/频率与时钟树状态：
+   ```bash
+   uname -r
+   cat /sys/firmware/devicetree/base/model; echo
+   for f in governor cur_freq available_frequencies; do echo "$f: $(cat /sys/class/devfreq/dmc/$f)"; done
+   grep -E "scmi_clk_ddr|scmi_clk" /sys/kernel/debug/clk/clk_summary
+   dmesg | grep -iE "bl31|dmc" | head -n 20
+   ```
+3. **CPU governor 与绑核**：短时内存带宽测试受 CPU 频率爬升速度影响很大。跑分时应将 CPU governor 设为 `performance`（`bench/run_bench.sh` 会自动临时设置并在退出时恢复原 governor），单线程测试绑在一个 A76 大核上（CPU 4–7，例如 `taskset -c 4`）。多轮测试（建议 ≥3 次）取中位数。
+4. **同一二进制原则**：`tinymembench` 对编译器版本和编译选项（`-O2`/`-O3`、`-march`、静态/动态链接、glibc 版本）敏感。A/B 对比必须使用**同一个二进制文件**在前后两种状态下运行，不能混比不同编译参数产生的数值。
+5. **测试前温度与环境**：冷启动静置片刻再测，记录环境温度与散热器条件；供电需满足 875 mV DDR 电压档的功耗。
 
 ---
 
-## 3. 测试前准备
+## 2. 指标口径与单位换算
 
-### 3.1 环境与供电检查
+官方 2750 参数档的 PLL 实际锁点为 **2736 MHz（WCK）**，等效传输率 **5472 MT/s**（`2736 × 2`）。总线宽度为 **64-bit（8 Byte）**，引脚理论峰值带宽为：
 
-- 每次刷机测试前确认板上跑的是正确的内核和根分区（避免误登到局域网里其他同型号 Orange Pi 板子——局域网内若有多块板子，**先用 MAC 地址核对**，本 16GB 板 WiFi MAC 为 `<BOARD_NET_ID>`、有线 MAC 为 `<BOARD_NET_ID>`，并在 SSH 登录后核对 `uname -r`、`cat /sys/firmware/devicetree/base/model`、`findmnt /`）。
-- 确认 eMMC 根分区空间充足、`cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` 正常。
-- 供电稳定（2750 档 + NPU 锁 1 GHz 会增加功耗，务必用足功率电源），环境温度相对稳定。
-
-### 3.2 把测试程序放到板子上
-
-在仓库根目录执行（Linux/Git Bash 有 `scp` 时）：
-
-```bash
-scp -r bench root@<板子IP>:/root/memperf_bench/
+```text
+5472 MT/s × 8 Byte = 43,776 MB/s ≈ 43.78 GB/s（十进制；40.77 GiB/s）
 ```
 
-`run_bench.sh` 获取 `tinymembench` 的优先级为：`TINYMEMPREBUILT` 环境变量指定的预编译二进制 → 系统已安装的 `tinymembench`（如 `sudo apt install -y tinymembench`）→ 自动从上游 <https://github.com/ssvb/tinymembench> 固定 commit `a2cf6d7e382e3aea1eb39173174d9fa28cad15f3` 下载源码在板端编译。**仓库内不再存放任何第三方源码压缩包**（也可参考 `manifest.json` 中 `tinymembench` 条目核对来源）。
+| DDR 状态 | WCK 时钟 | 等效数据率 | 引脚理论带宽（64-bit） |
+|---|---|---|---|
+| 上游默认 `lp5_freq=2400` | 2400 MHz | 4800 MT/s | 38.40 GB/s |
+| 官方最高 `lp5_freq=2750`（本项目默认） | 2736 MHz（PLL 实锁） | 5472 MT/s | 43.78 GB/s |
 
-在板子上直接执行：
+引脚理论带宽是 DQ 数据线原始线速，未扣除刷新周期（tREFI）、读写总线方向切换（turnaround）、行激活/预充电和内存控制器仲裁开销，实际应用带宽低于该数值属正常现象。
+
+各工具输出数字的口径**并不相同**，对比前先按下表统一：
+
+| 工具与指标 | 打印数字含义 | 换算为 DRAM 双向总流量（R+W） |
+|---|---|---|
+| `tinymembench` `C copy backwards` / `standard memcpy` / `C copy prefetched ...` | 每秒拷贝的字节数 | 约为打印值 × 2 |
+| `tinymembench` `standard memset` / `C fill` | 每秒写入的字节数（纯写） | 约为打印值 × 1 |
+| `bw_stress` `Read-ldnp`（`ldnp` 非临时读） | 单向纯读字节速率（代码乘 `mult=1.0`） | 读流量 = 打印值 |
+| `bw_stress` `Write-stnp`（`stnp` 非临时写） | 单向纯写字节速率（代码乘 `mult=1.0`） | 写流量 = 打印值 |
+| `bw_stress` `NT-Copy` / `libc-memcpy` | **已包含读+写双向合计流量**（代码乘 `mult=2.0`） | 打印值本身（÷2 才是拷贝字节速率） |
+
+---
+
+## 3. 测试工具与复现步骤
+
+仓库 `bench/` 目录提供三个脚本/源码文件：
+
+- `bench/bw_stress.c`：分配两个 512 MiB（64 字节对齐）缓冲区。
+  - **Phase A（带宽）**：分别用 `ldnp` 纯读、`stnp` 纯写、`ldnp`/`stnp` 非临时拷贝、`libc memcpy` 四种模式，在 4 组 CPU 组合上测试：1×A76（`{4}`）、2×A76（`{4,5}`）、4×A76（`{4,5,6,7}`）、8 核混合（`{0..7}`）。
+  - **Phase B（数据完整性压测）**：4 个 A76 核并发执行 60 秒非临时写入确定性伪随机 pattern + 读回逐块校验，输出 `STRESS_RESULT duration=... total_passes=... total_block_errors=... DATA_INTEGRITY_OK`（只有 `total_block_errors=0` 才算通过）。
+- `bench/run_bench.sh`：在板端自动完成编译、运行与结果收集（需要 root）。
+  - 用系统 `gcc` 编译 `bw_stress` 到 `/tmp/memperf_bench/`。
+  - `tinymembench` 获取优先级：环境变量 `TINYMEMPREBUILT` 指定的预编译二进制 → 系统已安装的 `tinymembench` → 从 <https://github.com/ssvb/tinymembench> 固定 commit `a2cf6d7e382e3aea1eb39173174d9fa28cad15f3` 下载源码包到 `/tmp/memperf_bench/` 并本地 `make`。
+  - 测试期间把所有 CPU `scaling_governor` 临时设为 `performance`，通过 `trap` 在退出时恢复原值。
+  - `tinymembench` 只跑到带宽测试段结束（检测到 `ARM STNP fill` 后终止该子进程并 `wait` 回收），不跑后面的随机延迟长测试。
+  - 结果保存在 `/tmp/memperf_bench/`：`bw_stress_result.txt`、`tinymembench_full.txt`、提取出的带宽段 `tinymembench_bw.txt`。
+- `bench/run_with_perf.sh`：通用命令包装器，临时把 CPU governor 切为指定值（默认 `performance`）、可选绑核运行任意命令，命令结束、出错或收到信号时自动恢复原 governor。
+
+在板子上复现（假设通过 SSH 登录板子）：
 
 ```bash
-sudo apt-get install -y build-essential tinymembench   # 推荐，若板子已联网
+# 在电脑端把 bench/ 拷到板子
+scp -r bench root@<板子IP>:/root/memperf_bench/
+
+# 在板子上执行
+sudo apt-get update && sudo apt-get install -y build-essential tinymembench
 cd /root/memperf_bench
 sudo bash run_bench.sh
 ```
 
-`run_bench.sh` **只使用标准 gcc、sysfs、devfreq 与内存应用层代码，绝不使用 `/dev/mem` 访问任何寄存器**，运行结束会恢复测试前的 CPU governor。
-
----
-
-## 4. 建议的 A/B 实验矩阵
-
-本项目的完整修补方案通过 `python scripts/build.py --ddr 2750`（或 `sudo bash scripts/build_upstream.sh --ddr 2750`）从上游构建。逐组对比时用 RKDevTool 在 Loader/MaskROM 模式下把整片 `.img` 烧录到 eMMC 测试（不要用“只替换运行中系统的 `/boot` 内核”代替整片刷写来测固件变量，因为 BL31 和 DDR blob 都在 eMMC 前 30MB 扇区里，必须整片烧写才生效）：
-
-| 组号 | 构建/镜像方式 | DDR 参数 | BL31 | 内核与 DMC | 测试目的 |
-|---|---|---|---|---|---|
-| **A0** | Orange Pi 官方原版 `.img`（SHA 与官方 `.sha` 相符） | 原厂档位（实锁或出厂参数） | 上游 `next` 出厂 BL31 | 原厂 7.3.8，无 DMC devfreq | **原厂基线** |
-| **A1** | `build_upstream.sh --ddr 2750` 后，在板端临时对比 governor，或研究时手动在 `orangepi-build` 保留 mainline BL31（`apply_overlay` 前备份 `lib.config` 改 `MEMPERF_BL31_ELF=""`） | 2750 | mainline TF-A（若未换官方 BL31） | 补丁内核（DMC 驱动检测到非瑞芯微 DDR SMC 时安全退出） | 验证驱动在缺少瑞芯微 DDR SMC 时不会把机器搞挂 |
-| **A2** | 本项目完整镜像（`--ddr 2750`），开机后切 `governor` 对比 | 2750 | **官方 BL31 v1.56** | 补丁内核 + DMC `simple_ondemand` | 省电 governor 下轻载 528 MHz、重载自动升频表现 |
-| **A3（本项目默认推荐）** | **本项目完整镜像（`build.py` 默认参数 `--ddr 2750`）** | **2750（实锁 2736）** | **官方 BL31 v1.56** | **补丁内核 + DMC `performance` 锁最高 OPP（875 mV）** | **完整方案**：官方 BL31 DDR SMC + DDR 2750 参数 + DMC 驱动真实变频/锁频 |
-
-> 动态调频实测对比（无需重新刷机）：在 A3 同一系统上执行 `echo simple_ondemand | sudo tee /sys/class/devfreq/dmc/governor`，静置约 6 秒可见 `scmi_clk_ddr` 降到 528 MHz；跑内存负载 1 秒内拉回 2736 MHz；再 `echo performance | sudo tee /sys/class/devfreq/dmc/governor` 锁定满频，可验证驱动做的是真实硬件 DFS 而非固定频率伪装。
-
----
-
-## 5. 每组要记录的关键项目
-
-每个组合在烧录并进入系统后执行以下命令记录系统状态：
+运行单个内存敏感程序并临时锁定 CPU 性能 governor：
 
 ```bash
-uname -a
-cat /sys/firmware/devicetree/base/model; echo
-
-# 内核日志中的 DDR / BL31 / DMC 证据
-dmesg | grep -iE "dmc|bl31|atf|lpddr|ddr" | head -n 80
-
-# devfreq 频率（含 DMC 与 NPU）
-for d in /sys/class/devfreq/*; do
-  echo "$d: gov=$(cat $d/governor 2>/dev/null) cur=$(cat $d/cur_freq 2>/dev/null) avail=$(cat $d/available_frequencies 2>/dev/null)"
-done
-
-# DDR 时钟树关键节点
-grep -E "sclk_dsu|aclkm_dsu|aclk_center_root|scmi_clk_ddr" /sys/kernel/debug/clk/clk_summary
+sudo bash bench/run_with_perf.sh --cpus 4-7 -- taskset -c 4-7 <你的程序> [参数...]
 ```
 
-### 性能测试轮次（每组至少跑 3 轮取中位数）
+---
 
-1. 冷启动静置 3 分钟让温度稳定，记录初始温度。
-2. 运行 `tinymembench`（关注 `C copy backwards`、`C copy`、`standard memcpy`、`standard memset`、内存延迟项 4MB/16MB 访问延迟）。
-3. 运行 `bw_clean` 多核稳态纯读/纯写/拷贝（如文件存在则执行）。
-4. 运行 `bw_stress` 非临时写 + 逐字读回校验 **60 秒起步**（超频/稳定性测试建议逐步加到 5–10 分钟），记录轮数、误码数、是否有 hang/重启。
+## 4. 实测数据
 
-### 结果记录表（本机 2026-12-23 已实测填入）
+### 4.1 `tinymembench` 前后对比
 
-| 组号 / 说明 | DDR 实际锁点 | `C copy backwards` (MB/s) | `standard memcpy` (MB/s) | `standard memset` (MB/s) | 校验压测完成轮数 / 误码 | 备注 |
-|---|---|---|---|---|---|---|
-| 原厂 7.3.8 内核 + 原厂 TF-A（DDR 2750 参数档，实锁 2736） | 2736 MHz | **9,526.3** | **10,160.2** | **23,328.9** | 早期同配置 4,242 轮 / 0 误码 | 原生 `tinymembench` 同编译参数基线 |
-| BL31 v1.56 + DDR2750（DMC 未激活，内核装了但未加载驱动） | 2736 MHz | — | — | — | **4,224 轮 / 0 误码**（`bw_stress` 同二进制） | `libc-memcpy` 4×A76 = 19.93 GB/s（读+写双向总流量，折合拷贝约 9.97 GB/s）；仍卡 ~21 GB/s 双向 |
-| **完整 `dmc-perf`（BL31 v1.56 + DDR2750 + DMC 锁最高档 + 875 mV）** | **2736 MHz** | **12,422.2** | **13,140.5** | **29,948.9** | **5,433 轮 / 0 误码**（`bw_stress` 同二进制） | `libc-memcpy` 双向总流量 1×A76=26.57、2×A76=28.44 GB/s（折合拷贝速率分别为 13.29 / 14.22 GB/s）；温度约 61–62°C |
+条件：板端原生 GCC 15.2（Makefile 默认 `-O2`）编译的**同一个 `tinymembench` 二进制**，`taskset -c 4` 绑单个 A76 大核，测试期间 CPU governor 为 `performance`。双方 DDR 参数均为官方 2750 档（实锁 2736 MHz）。
 
-**同二进制交叉编译版 `tinymembench`（`gcc11.2 -O3 -march=armv8.5-a -static`）补充对比**（注意因编译参数与原生不同，绝对值不同，只看同二进制前后差值）：`C copy backwards` 在 DMC 前为 `8,191.8 MB/s` → DMC 后为 `11,847.5 MB/s`（+44.6%）。这同时证明了**对比跑分必须用同一个二进制**，混比不同编译器编译的程序会得出错误结论。
+- **基线（DMC 未启用）**：未加载 DMC 驱动、未执行 DMC OPP 初始化与电压配对，`center`（`vdd_ddr_s0`）保持启动默认的 850 mV。
+- **完整方案**：官方 BL31 v1.56 + `rockchip_dmc` 驱动 `performance` governor（2736 MHz），`center` 875 mV、`mem` 750 mV。
+
+| 指标（MB/s，每秒拷贝/写入字节数） | 基线（DMC 未启用） | 完整方案 | 提升 |
+|---|---|---|---|
+| `C copy backwards` | 9,526.3 | **12,422.2** | **+30.4%** |
+| `standard memcpy` | 10,160.2 | **13,140.5** | **+29.3%** |
+| `standard memset` | 23,328.9 | **29,948.9** | **+28.4%** |
+| `C copy prefetched (64 bytes step)` | 10,171.7 | **13,670.5** | **+34.4%** |
+
+按口径换算，`standard memcpy` 对应的 DRAM 双向总流量约为 **20.32 GB/s → 26.28 GB/s**。
+
+交叉编译静态版（`gcc 11.2 -O3 -march=armv8.5-a -static`，**同一个二进制**前后各跑一次）的 `C copy backwards` 为 **8,191.8 → 11,847.5 MB/s（+44.6%）**。该组与上表绝对值不同源于代码生成差异，各自组内的相对提升方向一致。
+
+### 4.2 `bw_stress` 带宽与 60 秒压测对比
+
+条件：同一个 `bw_stress` 二进制，CPU governor 为 `performance`。
+- **基线**：已使用官方 BL31 v1.56 和 DDR 2750 参数（PLL 2736 MHz），但未加载 DMC 驱动。
+- **完整方案**：BL31 v1.56 + DMC 驱动激活并锁定 `performance`（含 875 mV / 750 mV 电压配对）。
+
+| 测试项 | 口径 | 基线（DMC 未加载） | 完整方案 | 提升 |
+|---|---|---|---|---|
+| `libc-memcpy` 1×A76 | 双向 R+W | 19.69 GB/s | **26.57 GB/s** | +35.0% |
+| `libc-memcpy` 2×A76 | 双向 R+W | 20.68 GB/s | **28.44 GB/s** | +37.5% |
+| `libc-memcpy` 4×A76 | 双向 R+W | 19.93 GB/s | **24.48 GB/s** | +22.8% |
+| `Write-stnp` 4×A76 | 单向纯写 | 20.73 GB/s | **26.47 GB/s** | +27.7% |
+| `NT-Copy` 4×A76 | 双向 R+W | 20.36 GB/s | **25.32 GB/s** | +24.4% |
+| 60 秒写后读回校验完成轮数（4×A76） | 校验吞吐轮数 | 4,224 轮（0 误码） | **5,433 轮（0 误码）** | **+28.7%** |
+
+两组压测结果均为 `DATA_INTEGRITY_OK`（`total_block_errors=0`），全程无死机或重启，连续满载后温度约 61–62°C。可见只换 BL31 与 DDR 频率参数而不启用 DMC 驱动时，多核带宽仍卡在约 20 GB/s（双向），完整启用 DMC 与配套电压后才达到正常吞吐。
+
+### 4.3 DMC 动态调频（DVFS）验证
+
+在完整方案系统上无需刷机即可切换 governor 验证真实硬件变频：
+
+| 操作 | 实测结果 |
+|---|---|
+| 初始状态 `governor=performance` | `/sys/class/devfreq/dmc/cur_freq` 与 `scmi_clk_ddr` 均为 `2736000000` Hz |
+| 写入 `simple_ondemand` 后空闲约 6 秒 | `cur_freq` 与硬件时钟 `scmi_clk_ddr` 均降至 **`528000000` Hz** |
+| 施加内存带宽负载 | **1 秒内**回升到 **`2736000000` Hz**（连续多次采样保持满频） |
+| 写回 `performance` | 稳定保持 `2736000000` Hz |
+
+切换前后读取 `/sys/class/devfreq/dmc/trans_stat`，记录了 `528 MHz` 驻留约 6248 ms、`2736→528 MHz` 1 次、`528→2736 MHz` 1 次（`Total transition : 2`），与 `clk_summary` 中 `scmi_clk_ddr` 的实际频率变化一致，确认驱动执行的是真实硬件 DFS 而非软件数值伪装。日常省电场景使用 `simple_ondemand` 即可，对延迟最敏感的满载场景使用 `performance`。
+
+### 4.4 完整方案下的流式访存吞吐参考
+
+在 CPU `performance`、DMC `performance`（2736 MHz）、大缓冲区（远大于 L1/L2/3 MB L3）下测得的参考吞吐（非临时指令 `ldnp`/`stnp`）：
+
+| 负载类型 | 1×A76 | 2×A76 | 4×A76 | 8 核混合（4×A76 + 4×A55） |
+|---|---|---|---|---|
+| 纯读 `ldnp`（单向） | 19.04 GB/s | 24.94 GB/s | **26.81 GB/s** | 23.91 GB/s |
+| 纯写 `stnp`（单向） | **29.14 GB/s** | 28.12 GB/s | 28.39 GB/s | 24.40 GB/s |
+| 非临时拷贝 `ldnp`/`stnp`（双向 R+W） | 24.81 GB/s | **28.08 GB/s**（拷贝速率 14.04 GB/s） | 25.29 GB/s | — |
 
 ---
 
-## 6. 稳定性与温控判据
+## 5. 应用层使用要点
 
-- **算力/带宽提升必须附带稳定性**：任何一组在 60s 内出现内存校验误码、kernel panic、系统卡死或自动重启，直接判定该档不可用，不要拿它的瞬时峰值跑分作为结论。
-- **NPU 负载测试配合**：如果同时测试 NPU 锁 1.0 GHz 对整体带宽/推理速度的影响，可用 RKNN 官方模型推理 demo（或 `stress-ng` 模拟内存争抢）观察锁 NPU 前后差异。NPU 调频在开机后用 sysfs 做即可，本项目不打包 NPU 逻辑（详见 README 7.3 节）。
-
----
-
-## 7. 进阶：平台纯读/纯写/非临时拷贝极限与逼近理论带宽分析
-
-完整实测表格（纯写 1×A76 即封顶 29.14 GB/s、纯读 4×A76 封顶 26.81 GB/s、2×A76 非临时拷贝双向 28.08 GB/s、8 核混小核反降、THP/IRQ 对照实验）以及 MSCH/NoC QoS、DSU 总线提频的可行性与风险评估，见 **[docs/PUSHING_LIMITS.md](PUSHING_LIMITS.md)**。
+1. **短时或间歇性内存负载注意 CPU governor**：持续满载循环下 `ondemand` 会升到大核高频，与 `performance` 差别不大；但在有空闲间隙的**突发式内存访问**下，`ondemand` 核频率偏低会明显拉低吞吐（实测 4 核突发纯读在默认 `ondemand` 下约 16 GB/s，切 `performance` 后约 25 GB/s，`schedutil` 对这类突发改善有限）。短时任务可用 `bench/run_with_perf.sh` 临时设置并在退出时自动恢复，无需全局常驻。本板 cpufreq 分为 3 个 policy（`policy0` 对应 CPU0–3，`policy4` 对应 CPU4–5，`policy6` 对应 CPU6–7），`run_with_perf.sh` 会统一处理所有 `policy*/scaling_governor`。
+2. **线程数与绑核**：带宽敏感线程优先绑定 A76 大核（CPU 4–7，`taskset -c 4-7`）。纯写 1–2 个 A76 即可接近写通路吞吐上限；纯读与非临时拷贝以 2–4 个 A76 线程为宜，超过 4 线程或混入 A55 小核会因争抢和跨簇一致性开销使总吞吐下降。
+3. **按工作集大小选择加载/存储指令**：数据流远超缓存容量时使用非临时访存（`ldnp`/`stnp` 或编译器 non-temporal intrinsic）可避免缓存行填充（RFO）额外流量和缓存污染；若单核工作集能放进 512 KB 私有 L2（实测约 ≤384 KB），普通缓存加载 `ldp` 明显更快（实测 384 KB 工作集单核 `ldp` 读为 42.11 GB/s，而 `ldnp` 仅 25.71 GB/s；64 KB 在 L1 内可达 111 GB/s 以上）。

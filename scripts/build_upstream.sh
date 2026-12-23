@@ -207,8 +207,10 @@ FINAL_IMG="${DIST_DIR}/${BASE_NAME}_memperf.img"
 echo "Built image: ${BUILT_IMG}"
 echo "Staging final image to: ${FINAL_IMG}"
 rm -f "${FINAL_IMG}" "${FINAL_IMG}.sha256"
-# Copy via sparse-aware cp where available to avoid inflating sparse holes
-cp --sparse=always "${BUILT_IMG}" "${FINAL_IMG}" || cp "${BUILT_IMG}" "${FINAL_IMG}"
+# Rename in place when on the same filesystem; otherwise copy with sparse awareness.
+if ! mv "${BUILT_IMG}" "${FINAL_IMG}" 2>/dev/null; then
+  cp --sparse=always "${BUILT_IMG}" "${FINAL_IMG}" || cp "${BUILT_IMG}" "${FINAL_IMG}"
+fi
 sync
 
 DDR_REPORT="${DIST_DIR}/ddr_patch_report.json"

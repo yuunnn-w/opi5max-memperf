@@ -1,140 +1,242 @@
 # opi5max-memperf
 
-**Memory bandwidth release patch project for Orange Pi 5 Max (RK3588) — built as a native `userpatches` overlay on top of upstream `orangepi-build`, with GitHub Actions CI.**
+English | [简体中文](README.md)
 
-This project builds the latest system image directly from Orange Pi's official upstream build framework [`orangepi-xunlong/orangepi-build`](https://github.com/orangepi-xunlong/orangepi-build) (`next` branch). It applies our kernel patches, config fragment, and BL31 replacement through upstream's native **`userpatches/` mechanism** (zero modifications to upstream git-tracked files), then writes Rockchip's official highest LPDDR5 parameter profile (`lp5_freq=2750`, actual PLL lock **2736 MHz**) into the finished `.img` using Rockchip's official `ddrbin_tool.py`.
+Memory subsystem patch overlay for **Orange Pi 5 Max (RK3588) `linux7.3.8` images**. It builds on Orange Pi's official build framework [`orangepi-xunlong/orangepi-build`](https://github.com/orangepi-xunlong/orangepi-build) (`next` branch), applying kernel patches, configuration, and BL31 firmware through upstream's native **`userpatches/` mechanism**, and writes Rockchip's official highest LPDDR5 parameter profile (`lp5_freq=2750`, actual PLL lock **2736 MHz**) after the image is built using Rockchip's official tool.
 
-> **No third-party source tarballs, toolchain archives, or binary firmware blobs are stored in git.** Kernel, U-Boot, and build framework sources are pulled from their upstream repositories by `orangepi-build` itself. The Rockchip BL31 ELF and `ddrbin_tool.py` are fetched from Rockchip's official `rockchip-linux/rkbin` repo and SHA256-verified against `manifest.json`. Rockchip's official BSP kernel source (`rockchip-linux/kernel`, branch `develop-6.1`) is fetched as reference files to cross-check SMC ABI compatibility in CI.
+All settings stay within official frequency and voltage specifications (no overclocking). This repository does not store third-party source archives, cross toolchains, or firmware binaries; everything is fetched from upstream at build time and SHA256-verified against `manifest.json`.
 
 ---
 
-## 1. What it fixes (and why)
+## 1. What it fixes and how
 
-The stock Orange Pi 5 Max `linux7.3.8` (`next` lineage) image leaves memory bandwidth on the table for three reasons:
+The stock `1.0.6` (`BRANCH=next`) image leaves LPDDR5 below its official top profile for three reasons:
 
-1. **Mainline TF-A BL31 lacks Rockchip's proprietary DDR SMC service.** Upstream `rockchip64_common.inc` points `BL31_PATH` to `rk3588_bl31_tfa_v2.13.0.elf` only when `BRANCH == next` (the `current` branch uses `rk3588_bl31_v1.56.elf`). Mainline TF-A v2.13.0 on RK3588 does not implement Rockchip's `SIP_DRAM_CONFIG` (`0x82000008`) / `SIP_SHARE_MEM` SMC handlers or CM0 DDR frequency-change handshake.
-2. **Missing DMC devfreq driver and device tree nodes.** The `orange-pi-7.3` kernel config disables `CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ`, and `rk3588-orangepi-5-max.dts` has no `dmc` node / OPP table. DDR stays at its boot-default state without coupled frequency/voltage scaling.
-3. **Conservative DDR blob frequency parameters.** Upstream `next`'s DDR blob (`v1.24`) ships with `lp5_freq=2400` and non-optimal `f1/f2/f3` parameters, whereas the official highest LPDDR5 tier for this board is `lp5_freq=2750` (actual PLL 2736 MHz) with `f1=528`, `f2=1068`, `f3=1560` and official voltage pairs (`center` 875 mV / `log` 750 mV).
+1. **BL31 lacks Rockchip's DDR SMC service.** Upstream `rockchip64_common.inc` sets `BL31_PATH` to mainline TF-A `v2.13.0` when `BRANCH == next`. That build does not implement Rockchip's `SIP_DRAM_CONFIG` (`0x82000008`) / `SIP_SHARE_MEM` (`0x82000009`) DDR SMC handlers or the DDR CM0 frequency-switch firmware.
+2. **Kernel lacks the RK3588 DMC devfreq driver and device tree data.** `orange-pi-7.3` has no `rockchip_dmc.c`, no `dmc` node or OPP table in the board DTS, and the corresponding Kconfig options are disabled, so DDR frequency and voltage cannot be managed or scaled together by Linux.
+3. **Conservative DDR initialization parameters.** Upstream's DDR blob (`v1.24`) ships with `lp5_freq=2400` (4800 MT/s) and `f1/f2/f3` of `534 / 1320 / 1968` MHz. Rockchip's official `ddrbin_tool.py` supports up to `lp5_freq=2750` for RK3588 LPDDR5 (5500 MT/s nominal tier, 2736 MHz actual PLL lock).
 
-**What the overlay changes (all official values, no overclocking beyond spec):**
+What the overlay changes:
 
-| Layer | Mechanism | Touches upstream tracked files? |
+| Component | Mechanism | Modifies upstream tracked files? |
 |---|---|---|
-| **BL31** | Official `rk3588_bl31_v1.56.elf` fetched from `rockchip-linux/rkbin` (SHA256 `2864c2fc...`), injected via `userpatches/lib.config` by setting `BL31_PATH` and replacing the `BL31=` token in `UBOOT_TARGET_MAP`. U-Boot's own Makefile / `decode_bl31.py` packs its ELF segments into `u-boot.itb`. | No |
-| **Kernel driver + DTB** | Two patches in `patches/kernel/` installed to `userpatches/kernel/rockchip-rk3588-next/`: `0001` adds `&dfi`, `dmc` node and 4 OPPs (528 / 1068 / 1560 / 2750 MHz, official `opp-microvolt` triplets); `0002` adds `drivers/devfreq/rockchip_dmc.c` (Rockchip BL31 DDR SMC handshake, CM0 frequency switching, `-EPROBE_DEFER` probe retry fix) and Kconfig/Makefile entries. Applied by upstream `advanced_patch` (`lsdiff` + `patch --batch -p1 -N`). | No |
-| **Kernel config** | Upstream `linux-rockchip-rk3588-next.config` merged with only the 4 keys in `config/kernel.fragment` (`ARM_ROCKCHIP_DMC_DEVFREQ=y`, `DEVFREQ_GOV_PERFORMANCE=y`, `DEVFREQ_GOV_SIMPLE_ONDEMAND=y`, `INTERCONNECT=y`), written to `userpatches/<LINUXCONFIG>.config` (upstream's native config override path). | No |
-| **DDR parameters** | Post-build on `.img`: `ddr_rkns.py` + official `ddrbin_tool.py` patch `lp5_freq` and `lp5_f1/f2/f3_freq_mhz` in `config/ddr-2750.params`, recompute RKNS per-entry SHA256 and header hash, and write back to sector 64 (`0x8000`). | No binary editing of blobs; official tool does the edit |
-| **NPU clock** | **Intentionally not in this project.** The stock image already includes NPU devfreq (`/sys/class/devfreq/fdab0000.npu`, max official OPP **1.0 GHz / 850 mV**). Lock it at runtime after boot if desired (see section 6). | N/A |
+| **BL31** | Fetches `rk3588_bl31_v1.56.elf` from `rockchip-linux/rkbin` (pinned commit + SHA256 check) and uses `userpatches/lib.config` to set `BL31_PATH` and replace the `BL31=` argument in `UBOOT_TARGET_MAP`. Upstream U-Boot build packs it into `u-boot.itb`. | No |
+| **Kernel patches** | `patches/kernel/0001`: enables `&dfi`, adds `dmc` node and 4 OPPs (528 / 1068 / 1560 / 2750 MHz with official voltage triplets) in board DTS. `0002`: adds `drivers/devfreq/rockchip_dmc.c` (BL31 DDR SMC handshake, CM0 frequency switching, voltage coupling, `-EPROBE_DEFER` handling when `devfreq-event` is not ready) plus Kconfig/Makefile entries. Installed into `userpatches/kernel/<KERNELPATCHDIR>/` by `apply_overlay.py` and applied by upstream `advanced_patch`. | No |
+| **Kernel config** | Merges only the 3 keys in `config/kernel.fragment` (`CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ=y`, `CONFIG_DEVFREQ_GOV_PERFORMANCE=y`, `CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y`) into upstream `linux-rockchip-rk3588-next.config` and writes `userpatches/<LINUXCONFIG>.config`. | No |
+| **DDR parameters** | After `./build.sh` produces `.img`, `scripts/patch_ddr_image.py` invokes Rockchip's official `ddrbin_tool.py` to set `lp5_freq=2750`, `lp5_f1_freq_mhz=528`, `lp5_f2_freq_mhz=1068`, `lp5_f3_freq_mhz=1560` inside `idbloader` (all other parameters unchanged), then recomputes RKNS entry SHA256 and header hashes and writes sector 64 (`0x8000`) back. | Post-processing only; blob code is untouched |
 
-Default DMC governor is `performance` (max frequency immediately). Switching to `simple_ondemand` is verified on hardware to perform real DVFS (idle down to **528 MHz**, load ramps back to **2736 MHz** within ~1s).
-
----
-
-## 2. Using the CI (GitHub Actions)
-
-### `check-patches.yml` — fast compatibility & compile smoke (<15 min)
-- Triggers (no schedules and no PR triggers, per user request): `push` to `main`, `repository_dispatch` (`event_type: orangepi-build-updated`), and manual `workflow_dispatch` (inputs `pin_upstream` and `ob_ref`) as an on-demand fallback. Concurrency cancels superseded runs on the same branch.
-- Fetches official Rockchip resources + Orange Pi kernel tarball, verifies SHA256, cross-checks SMC constants and `share_params` ABI against Rockchip's official `develop-6.1` source.
-- Clones upstream `orangepi-build`, runs `apply_overlay.py` (asserts `git diff --name-only` is empty), applies kernel patches via upstream's exact `lsdiff`/`patch -p1 -N` pipeline, runs `make olddefconfig` (asserts the 4 config keys remain `=y`), and cross-compiles `drivers/devfreq/rockchip_dmc.o` and `rk3588-orangepi-5-max.dtb` (`dtc` check for `rockchip,rk3588-dmc`).
-
-### `build-image.yml` — full patched OS image build (Ubuntu desktop by default)
-- Defaults are set for desktop distribution: `image_variant` = **`desktop`** (Ubuntu desktop GNOME image; `server`/`minimal` still selectable manually), `ddr` = **`'2750'`**, `release` = `resolute` (or `trixie`), and `publish_release` = **`true`**. Triggers (no `schedule` cron): `push` to `main`, `repository_dispatch` (`orangepi-build-updated`), and manual `workflow_dispatch`. `concurrency` uses `cancel-in-progress: true` so at most ONE build runs at a time (a newer push/dispatch cancels a superseded in-progress build instead of queueing stale multi-hour builds). On success, `push` and `repository_dispatch` runs always publish a Release and prune to the latest 2 (manual `workflow_dispatch` honors the `publish_release` checkbox).
-- **Compressed images only in Releases**: `prepare_release_assets.py` compresses the built `.img` with `xz -T0 -2`. If the `.xz` exceeds GitHub's hard 2 GiB per-asset limit, it is automatically split into 1.9 GB chunks (`*.part-0001`, etc.) so every file is directly downloadable. `release_assets/` never contains uncompressed `.img` files. Each release also gets `SHA256SUMS.txt`, `raw_image_sha256.txt`, `provenance.json`, and `RELEASE_NOTES.md` with exact reassembly/decompress/verify commands (`LC_ALL=C cat ...part-* > image.img.xz`, `xz -d`, `sha256sum -c`).
-- **Publish flow & keeping only the latest 2 releases**: each successful run creates a unique tag `memperf-<UTC-timestamp>-r<run_number>` as a draft, uploads all compressed assets, then marks it published with `--draft=false --latest` (so nobody downloads a half-uploaded release). Immediately afterwards, `scripts/prune_releases.py` lists published releases and **keeps only the newest 2 `memperf-` releases** (deleting older release entries and their binary assets via `gh release delete --yes` without `--cleanup-tag`, so git tags/commits are untouched). It never deletes drafts or non-`memperf-` releases, and always protects `--keep-tag` (the just-published release).
-- **Storage savings**: Actions Artifacts only upload small build reports (`provenance.json`, verification reports, `.sha256`, 7-day retention) — raw 9 GB images are not duplicated into Artifacts.
-- **How upstream `orangepi-build` changes trigger CI without GitHub cron**: GitHub Actions cannot natively subscribe to `push` events of another repository. Our workflows listen for `repository_dispatch` events (`types: [orangepi-build-updated]`). The helper `scripts/check_upstream_dispatch.py` checks `git ls-remote` of `orangepi-xunlong/orangepi-build` `next`, compares against a GitHub Actions repository variable (`ORANGEPI_BUILD_LAST_SHA`), and sends a `repository_dispatch` via `gh api` **only when the upstream commit actually changed** (first run only records baseline; `--dry-run` is read-only; auto-detects system proxy). Run it manually or from a scheduler on your own machine — each check costs zero GitHub Actions minutes.
-- Runs `sudo bash scripts/build_upstream.sh` on `ubuntu-24.04` with `EXIT_PATCHING_ERROR=yes`, `NO_APT_CACHER=yes`, non-interactive `userpatches/config-default.conf`, and pre-step runner disk cleanup. `timeout-minutes: 360` (GitHub 6h cap; desktop builds take ~1.5–3 h on hosted runners).
+The default DMC governor is `performance` (locks 2736 MHz with `center` = 875 mV / `mem` = 750 mV). Switching to `simple_ondemand` (`upthreshold=40`, `downdifferential=20`) is verified on hardware to perform real DVFS: idle down to 528 MHz after ~6 s, back to 2736 MHz within ~1 s under memory load.
 
 ---
 
-## 3. Local builds
+## 2. Repository layout
 
-### From Windows (automates WSL2, safe with non-ASCII repo paths)
+```text
+opi5max-memperf/
+├── .github/workflows/
+│   ├── check-patches.yml         # Fast check: ABI check, patch application, driver & DTB cross-compile
+│   └── build-image.yml           # Full image build, xz compression, release, keep latest 2 releases
+├── patches/
+│   ├── kernel/                   # 0001 DTS/OPP patch, 0002 DMC driver patch, series
+│   └── orangepi-build/           # Notes on userpatches integration
+├── overlay/                      # Templates for userpatches/lib.config and config-default.conf
+├── config/
+│   ├── kernel.fragment           # 3 kernel config overrides
+│   └── ddr-2750.params           # 4 official DDR 2750 LPDDR5 parameters
+├── bench/                        # On-board bandwidth and data-integrity stress tools
+│   ├── bw_stress.c               # Non-temporal / libc memcpy bandwidth + 60s write-read verify
+│   ├── run_bench.sh              # One-command board benchmark (builds tools, restores CPU governor)
+│   └── run_with_perf.sh          # Runs a command with temporary CPU governor and restores on exit
+├── scripts/                      # Upstream fetch, overlay install, DDR post-processing, verification, CI helpers
+├── docs/
+│   ├── ARCHITECTURE.md           # Image layout, BL31 differences, DMC driver protocol and integration design
+│   ├── BENCHMARK.md              # Metric definitions, test procedure, measured results
+│   └── REUSE_NEW_IMAGES.md       # How to rebuild and adapt to newer upstream releases
+├── LICENSES/                     # License texts and scope notes
+├── manifest.json                 # Upstream repos, pinned commits, URLs, SHA256 hashes
+├── THIRD_PARTY_NOTICES.md        # Third-party / official resource provenance and licenses
+└── LICENSE                       # MITNC-1.0 (kernel patches are GPL-2.0; see LICENSES/LICENSE-NOTES.md)
+```
+
+---
+
+## 3. Building locally
+
+### 3.1 Native Linux (or inside a WSL2 shell)
+
+Requires root (loop mounts, chroot, debootstrap). Work directory must be on a Linux-native filesystem, contain no whitespace, and have 60 GB+ free disk space.
+
+```bash
+sudo bash scripts/build_upstream.sh \
+  --release resolute \
+  --image-variant desktop \
+  --ddr 2750 \
+  --work-dir /var/tmp/opi5max-memperf-work \
+  --dist-dir "$PWD/dist"
+```
+
+Common options: `--release resolute|trixie`, `--image-variant desktop|server|minimal`, `--ddr 2750|stock`, `--pin-upstream yes|no`, `--proxy <url>`, `--clean yes`, `--kernel-config <LINUXCONFIG>`, `--kernel-patch-dir <KERNELPATCHDIR>`. Full list: `sudo bash scripts/build_upstream.sh --help`.
+
+The output directory (`--dist-dir`) contains:
+- `*_memperf.img` and `.img.sha256`: final flashable image and checksum;
+- `provenance.json`: build provenance (upstream commit, BL31/tool SHA256, patch hashes, before/after DDR parameters, verification results);
+- `verify_report.json`, `ddr_patch_report.json`, `protocol_check.json`, `orangepi-build.log`.
+
+### 3.2 From Windows with WSL2
+
+Prerequisites: WSL2 with an Ubuntu distribution (default name `Ubuntu`, configurable via `--wsl-distro`) running as root, 60 GB+ free disk.
+
 ```powershell
 # Default: latest upstream next + orange-pi-7.3, DDR 2750, resolute desktop image
 python scripts/build.py
 
-# With local proxy and desktop variant
+# Custom proxy and image variant
 python scripts/build.py --proxy http://127.0.0.1:7890 --image-variant desktop
 
-# Pin to manifest commits and clean work dir
+# Pin to manifest.json commits and clean work directory
 python scripts/build.py --pin-upstream yes --clean yes
 ```
-`build.py` stages a pure-ASCII copy of repo scripts/patches/config into an ASCII staging directory (default `D:\opi5memperf_stage`), invokes `wsl.exe -d Ubuntu -u root` via native Windows Python (no MSYS `/` path mangling, no Chinese strings passed to bash), builds inside **WSL native ext4** (`/root/opi5memperf-work`, never DrvFS), and writes the final image directly to a Windows output folder (default `D:\opi5memperf_stage\dist`).
 
-### On native Linux / inside a WSL shell
+`build.py` copies the required project files into a pure-ASCII staging directory (default `D:\opi5memperf_stage`) and builds inside WSL native ext4 (`/root/opi5memperf-src`, `/root/opi5memperf-work`) so chroot/mknod do not run on `/mnt/...` (DrvFS). The final image is written to a Windows output directory (default `<stage-dir>\dist`). Non-ASCII repository paths on Windows are handled automatically.
+
+### 3.3 Applying manually to an existing `orangepi-build` checkout
+
 ```bash
-sudo bash scripts/build_upstream.sh --release resolute --image-variant desktop --ddr 2750 \
-  --work-dir /var/tmp/opi5max-memperf-work --dist-dir "$PWD/dist"
+python3 scripts/fetch_upstreams.py
+python3 scripts/apply_overlay.py --orangepi-build-dir /path/to/orangepi-build --image-variant desktop
+cd /path/to/orangepi-build
+sudo ./build.sh
+python3 /path/to/opi5max-memperf/scripts/patch_ddr_image.py /path/to/output/images/<built>.img
+python3 /path/to/opi5max-memperf/scripts/verify_built_image.py /path/to/output/images/<built>.img
 ```
 
-### Output verification (`scripts/verify_built_image.py`)
-Read-only checks (loop-mounted `ro,noload`, always unmounted in `finally`):
-- Valid MBR rootfs offset; RKNS container at `0x8000` with all entry/header SHA256 hashes valid and DDR `lp5_freq=2750`, `f1/f2/f3` matching `config/ddr-2750.params`.
-- FIT at sector 16384 with all embedded SHA256 hashes valid, and **every BL31 `PT_LOAD` segment byte-identical and load-address-identical** to the official `rk3588_bl31_v1.56.elf` (proves Rockchip BL31 was packed, not mainline TF-A).
-- As root on Linux: `/boot/config-*` contains all 4 required `=y` options, board DTB contains `rockchip,rk3588-dmc`, and `rockchip_dmc` is present in `/lib/modules`.
-
 ---
 
-## 4. Runtime NPU overclocking-free max frequency (not part of this overlay)
+## 4. CI and Release policy
 
-Stock image already supports NPU devfreq (official max OPP 1000 MHz @ 850 mV):
+### 4.1 Triggers and concurrency
+
+Neither workflow uses `schedule` or `pull_request` triggers. Automatic triggers are only:
+- `push` to the `main` branch of this repository;
+- `repository_dispatch` with `event_type: orangepi-build-updated` (upstream `orangepi-build` change notification).
+
+Manual `workflow_dispatch` is also available. `build-image` uses `concurrency: group: build-image, cancel-in-progress: true`, so at most one image build runs at a time and newer triggers cancel superseded in-progress builds.
+
+### 4.2 `check-patches` (fast compatibility check)
+
+Runs on `ubuntu-24.04` (~3–5 minutes):
+1. Fetches Rockchip `rkbin`, Rockchip `develop-6.1` reference sources, and the Orange Pi `orange-pi-7.3` kernel tarball, verifying SHA256 against `manifest.json`.
+2. Runs `check_protocol_against_rockchip.py` to compare 11 SMC macros and the 80-byte `share_params` struct layout.
+3. Applies the overlay to `orangepi-build` via `apply_overlay.py` and asserts `git diff --name-only` is empty (zero tracked file modifications).
+4. Applies kernel patches with upstream's `lsdiff` + `patch --batch -p1 -N` flow, runs `make olddefconfig`, and asserts the 3 config keys remain `=y`.
+5. Cross-compiles `drivers/devfreq/rockchip_dmc.o` and `rockchip/rk3588-orangepi-5-max.dtb` and checks with `dtc` for `rockchip,rk3588-dmc`.
+
+Manual inputs: `pin_upstream` (pin to `manifest.json` commits) and `ob_ref` (`orangepi-build` branch or commit).
+
+### 4.3 `build-image` (full image build and release)
+
+Defaults: `image_variant=desktop` (Ubuntu GNOME desktop), `release=resolute`, `ddr=2750`. `push` and `repository_dispatch` runs publish a Release on success; manual `workflow_dispatch` honors `publish_release` and allows `ddr=stock` (keep upstream DDR parameters, apply only BL31 and kernel patches).
+
+- **Compressed images only**: `scripts/prepare_release_assets.py` compresses the `.img` with `xz -T0 -2`. If the `.xz` exceeds 1.9 GB (GitHub Releases hard limit is 2 GiB per asset), it is split into `*.part-0001` chunks. Release assets contain the compressed image (or its parts), `SHA256SUMS.txt`, `raw_image_sha256.txt`, `provenance.json`, and `RELEASE_NOTES.md` (with reassembly/verification commands) — never an uncompressed `.img`.
+- **Draft-first publishing**: creates a draft release (`memperf-<UTC-timestamp>-r<run_number>`), uploads all assets, then marks it published with `--latest`.
+- **Keeps only the latest 2 releases**: after publishing, runs `scripts/prune_releases.py --keep 2 --keep-tag <current-tag>` to keep the newest 2 published `memperf-` releases and delete older releases and their binary assets. It does not pass `--cleanup-tag` (git tags and commits stay intact), never deletes draft or non-`memperf-` releases, and always protects `--keep-tag`.
+- **Minimal Actions Artifacts**: uploads only `provenance.json`, JSON verification reports, and `.img.sha256` (7-day retention) — raw multi-GB images are not duplicated into Artifacts.
+- **Hosted runner limits**: a pre-step removes unused preinstalled SDKs (Android SDK, dotnet, GHC, CodeQL, etc.) to free disk space (a full desktop build needs ~40–60 GB). `timeout-minutes` is 360; full desktop builds on GitHub-hosted 4-core runners typically take 1.5–3 hours.
+
+### 4.4 Triggering on upstream `orangepi-build` changes without GitHub cron
+
+GitHub Actions cannot natively subscribe to `push` events in an external repository (`orangepi-xunlong/orangepi-build`). Without `schedule`, an external check sends a `repository_dispatch` notification.
+
+`scripts/check_upstream_dispatch.py`:
+1. Queries `git ls-remote` for upstream `next` HEAD and compares it with the GitHub Actions repository variable `ORANGEPI_BUILD_LAST_SHA` (stored as a variable rather than committed back to git, avoiding trigger loops).
+2. If unchanged, exits without triggering CI.
+3. If changed, sends `repository_dispatch` (`event_type=orangepi-build-updated`) via `gh api` and updates the stored SHA on success. On first run (variable missing), it only records the baseline without triggering.
+
+Usage (requires `gh` installed and authenticated with repository access):
+
 ```bash
-echo performance | sudo tee /sys/class/devfreq/fdab0000.npu/governor
-cat /sys/class/devfreq/fdab0000.npu/cur_freq   # 1000000000
+# Read-only check: no variable writes, no dispatch
+python3 scripts/check_upstream_dispatch.py --dry-run
+
+# Check once; dispatch only if upstream changed
+python3 scripts/check_upstream_dispatch.py
 ```
-To restore dynamic scaling: `echo simple_ondemand | sudo tee /sys/class/devfreq/fdab0000.npu/governor` (or `simple_ondemand` for DMC in `/sys/class/devfreq/dmc/governor`). A sample `systemd` one-shot unit for automatic NPU `performance` lock on boot is documented in `README.md` section 7.
+
+To track upstream continuously without GitHub cron, run the second command from a scheduler on your own machine or server (e.g. Linux cron every 30–60 minutes or Windows Task Scheduler). Each check performs one lightweight `git ls-remote` (uses no GitHub Actions runner time) and only wakes CI when upstream actually changes. `--proxy <url>` can specify a proxy. Alternatively, any webhook relay can call `POST /repos/<owner>/<repo>/dispatches` with `{"event_type": "orangepi-build-updated"}`.
 
 ---
 
-## 5. Measured results and pushing toward the 43.78 GB/s theoretical limit
+## 5. Image verification and provenance
 
-Verified on hardware with this exact component combination (Rockchip BL31 v1.56 + DDR 2750 params + patched 7.3.8 kernel with `rockchip_dmc`):
-- `tinymembench` (same native GCC build): `C copy backwards` **9,526 → 12,422 MB/s (+30.4%)**, `standard memcpy` **10,160 → 13,141 MB/s (+29.3%)**, `standard memset` **23,329 → 29,949 MB/s (+28.4%)**.
-- 60s non-temporal write/readback stress: **5,433 iterations, 0 errors** (+28.7% effective throughput vs stock).
-- Real DMC DVFS verified via SCMI clock readback and `trans_stat`.
+`scripts/verify_built_image.py` performs read-only checks on the final `.img`:
+- Valid MBR and rootfs partition offset;
+- RKNS `idbloader` at sector 64 (`0x8000`): all embedded SHA256 and header hashes valid, and LPDDR5 `lp5_freq` / `f1` / `f2` / `f3` match the expected profile (`config/ddr-2750.params`);
+- U-Boot FIT at sector 16384 (`0x800000`): all embedded SHA256 hashes valid, and every `atf-*` node's load address and bytes match the `PT_LOAD` segments of official `rk3588_bl31_v1.56.elf` exactly (confirming Rockchip BL31, not mainline TF-A, was packed);
+- On Linux as root, mounts rootfs read-only (`mount -o ro,noload,loop`, unmounted in `finally`) and checks `/boot/config-*` for the 3 required `=y` options, board DTB for `rockchip,rk3588-dmc`, and `/lib/modules` for built-in or modular `rockchip_dmc`.
 
-Can we push closer to the theoretical pin limit (`5472 MT/s × 8 B = 43.78 GB/s`)?
-- **Pin limit vs real bandwidth, and unit caveat:** `tinymembench` `copy` prints *copied bytes per second* (multiply by 2 for DRAM R+W bus traffic). `bw_stress` `libc-memcpy`/`NT-Copy` already prints *R+W combined traffic*. A `28.08 GB/s` R+W non-temporal copy equals **14.04 GB/s copy rate**.
-- **Measured platform ceilings** (CPU `performance`, DMC `performance`):
-  - Pure write (`stnp`): **~29.1 GB/s even on a single A76** (29.95 GB/s memset) — bottleneck is downstream controller/DRAM write path, not core count.
-  - Pure read (`ldnp`): **~26.8 GB/s** on 2–4 A76 cores (19.0 GB/s on 1).
-  - Non-temporal copy (`ldnp`/`stnp`): best at **2×A76 → 28.08 GB/s R+W**; concurrent R/W mixes converge to ~27–29 GB/s.
-  - 8 cores including A55 efficiency cores **drops** throughput to ~23.9–24.4 GB/s. THP toggling and binding IRQs to little cores showed **no meaningful gain**.
-  - Single-thread C copy (~12.4 GB/s copy rate) is bounded by per-core MSHR outstanding-request depth (Little's Law), not DDR pin speed.
-- **Zero-risk ways to get the most today:** `performance` governor on DMC/CPU (and NPU if running inference), pin memory threads to **2–4 A76 cores (`taskset -c 4-7`)** (try **2 cores** for NT copies), and use **non-temporal `ldnp`/`stnp`** in code.
-- **Experimental headroom with hang/hard-reset risk (not enabled by default):**
-  1. **MSCH read-latency (`SET_MSCH_RL = 0x0a`) and NoC `qos@` priority/outstanding-depth tuning** — most promising for read bandwidth and R/W contention; wrong QoS values can deadlock the bus. Should be prototyped as an opt-in kernel debug module (never `/dev/mem`), tested one parameter at a time on-site.
-  2. **Raising DSU clock `sclk_dsu` (currently 1188 MHz → `aclkm_dsu` fixed at `/2` = 594 MHz)** via TF-A's DSU PVTPLL SCMI path — could lift `aclkm_dsu` to ~700 MHz and raise the A76 cluster's memory interface ceiling, but wrong voltage/frequency pair freezes the CPU cluster immediately (hard power-cycle required).
-  3. **Overclocking DDR beyond 2750:** not recommended — 2750 is the official max tier, and 3200 MHz crashed under load in testing.
-
-**Follow-up PMU-verified results (using kernel's built-in `rockchip_ddr` perf PMU for exact DRAM byte counts):** hardware DRAM traffic ceilings are ~26 GB/s pure read, ~27.6 GB/s pure write, and ~27.9 GB/s R+W for copy (14.1 GB/s copy rate) — `libc memcpy` on 2 A76 cores matches custom NT assembly within 0.4%. Source review also showed `SET_MSCH_RL` in BSP is only for rk3399/rk3528 display VOP underrun protection (not RK3588 CPU bandwidth), RK3588 has no separate SLC cache IP (only DSU 3 MB L3), and `sclk_dsu` feeds timer clocks so writing it is unsafe. **Two big safe wins found:** (a) **CPU `ondemand` governor cuts bursty memory throughput by 45–60%** (4×A76 burst read drops from ~25.3 GB/s under `performance` to ~16.0 GB/s; `schedutil` does not fix it; note RK3588 has three policies `policy0`/`policy4`/`policy6` and setting `policy0` to `performance` alone already recovers ~24.7 GB/s multi-thread bursts); (b) **L2 cache blocking/tiling into ≤384 KB per A76 core yields 42.1 GB/s single-core read with cached `ldp`** (64% faster than `ldnp` at L2-resident sizes, and >111 GB/s in L1). Single-thread DRAM reads also gain +15.5% (15.43 → 17.82 GB/s DRAM PMU) from `prfm pldl1keep` 512–1024B ahead.
-
-See [`docs/PUSHING_LIMITS.md`](docs/PUSHING_LIMITS.md) (Chinese, detailed tables and analysis) and [`docs/BENCHMARK.md`](docs/BENCHMARK.md).
+`provenance.json` records the `orangepi-build` commit, kernel tracking mode and pinned commit, Rockchip `rkbin` commit, BL31 and `ddrbin_tool.py` SHA256 hashes, patch and config hashes, before/after DDR parameters, and verification results.
 
 ---
 
-## 6. Verification status (honest boundary)
+## 6. Flashing and post-boot verification
 
-**Verified by running locally:**
-- Upstream fetch & SHA256 checks (`fetch_upstreams.py`, `verify_resources.py`) from official `rockchip-linux/rkbin` and `rockchip-linux/kernel` `develop-6.1` (blob extraction via `git show` avoids Windows NTFS `aux.c` filename issues).
-- Protocol cross-check against Rockchip official source: all 11 macros/enum values and `share_params` layout (15 declarations, 80 bytes) match.
-- `apply_overlay.py` on a fresh upstream `orangepi-build` checkout: zero tracked modifications, bash self-test of `lib.config` and real family `prepare_boot_configuration()` `UBOOT_TARGET_MAP` replacement pass.
-- Clean `orange-pi-7.3` source patched via upstream's **`advanced_patch()` function itself** and exact `lsdiff`/`patch` commands; `olddefconfig` keeps all 4 config keys; `rockchip_dmc.o` and board DTB cross-compile cleanly with Arm GCC 11.2 (and DTB contains the DMC compatible and all 4 OPP frequencies), and `rockchip_dmc.o` also compiles with Ubuntu 24.04 `gcc-aarch64-linux-gnu` (**GCC 13.3.0**, same compiler as `check-patches.yml`) with **zero compiler warnings**.
-- DDR param round-trip (`2400 ↔ 2750`) via `ddr_rkns.py` / `patch_ddr_image.py` with RKNS hash verification; `verify_built_image.py` full checks (including loop-mounted rootfs with verified automatic unmount on a synthetic image), and 3 negative controls confirmed to fail with non-zero exit (tampered BL31 `PT_LOAD` segment bytes, wrong `--ddr-expected`, tampered FIT embedded SHA256).
-- `prepare_release_assets.py` tested for both single `.xz` and a forced **308-part** split: simulated user download verified using the exact commands from `RELEASE_NOTES.md` (`sha256sum -c SHA256SUMS.txt` → `LC_ALL=C cat ...part-*` → `xz -d` → `sha256sum -c raw_image_sha256.txt`) reproduces a byte-identical image.
-- Real bugs caught and fixed during this self-testing: greedy glob swallowing `UBOOT_TARGET_MAP` suffix, `pipefail` aborting `lsdiff|grep` on patches with no new files, `--ddr-expected` not used in comparison, and 2-digit part numbering breaking lexicographic order past 99 parts.
-- Both workflow YAML files parsed with PyYAML, all `run:` blocks pass `bash -n`, embedded Python compiles, and `build.py`'s WSL launcher script passes `bash -n`.
+1. Use **RKDevTool** following the official Orange Pi 5 Max user manual to flash eMMC in Loader or MaskROM mode. Flash the full image to eMMC (DDR blob and BL31 live in the first 30 MB of the image; replacing only `/boot` is insufficient).
+2. After booting, verify the DMC device and frequency state (root required for debugfs):
 
-**GitHub Actions status:**
-- **`check-patches.yml` has passed on GitHub-hosted `ubuntu-24.04` runners on its first run (`success`)**: fetched upstream `orangepi-build` (`ac0392d9`) and `linux-orangepi` `orange-pi-7.3` (`1859415f`, kernel 7.3.8), verified Rockchip protocol ABI, zero tracked modifications, upstream `lsdiff`/`patch` application, `olddefconfig` flags, and cross-compiled both `rockchip_dmc.o` and `rk3588-orangepi-5-max.dtb`.
-- **`build-image.yml`** (multi-hour full OS image build): all its components (same kernel patches, same official BL31 ELF, same `ddr_rkns.py` DDR 2750 post-processing) were verified on the board earlier via a manually assembled build. Check the repository's Actions tab for status and artifacts of full image runs (duration/disk on free GitHub runners depends on `image_variant`; `server`/`minimal` recommended).
+```bash
+cat /sys/firmware/devicetree/base/model; echo
+cat /sys/class/devfreq/dmc/governor                 # performance
+cat /sys/class/devfreq/dmc/cur_freq                 # 2736000000
+cat /sys/class/devfreq/dmc/available_frequencies    # 528000000 1068000000 1560000000 2736000000
+grep scmi_clk_ddr /sys/kernel/debug/clk/clk_summary # 2736000000
+dmesg | grep -iE "bl31|dmc|ddr" | head -n 30
+```
+
+Expected key `dmesg` lines:
+
+```text
+rk3588-dmc-freq dmc: Rockchip BL31 DDR SMC version 0x100
+rk3588-dmc-freq dmc: DMC OPP 3: 2736000000 Hz (center 875000 uV, mem 750000 uV)
+rk3588-dmc-freq dmc: RK3588 DMC devfreq ready: governor=performance cur_freq=2736000000 Hz
+```
+
+3. Inspect or change the DMC governor:
+
+```bash
+cat /sys/class/devfreq/dmc/trans_stat
+echo simple_ondemand > /sys/class/devfreq/dmc/governor   # dynamic scaling (528 MHz idle -> 2736 MHz load)
+echo performance > /sys/class/devfreq/dmc/governor       # lock max OPP
+```
 
 ---
 
-## 7. Provenance and licenses
+## 7. Measured results summary
 
-- Full list of third-party/official repositories, branches, pinned commits, raw URLs, SHA256 hashes, and licenses: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`manifest.json`](manifest.json).
-- Re-fetch everything from upstream into `.cache/upstream/`: `python3 scripts/fetch_upstreams.py` (add `--latest` to resolve current branch HEADs and update `manifest.json`).
-- Compliance with Rockchip `rkbin` license: BL31 binary is never disassembled or modified (linked as-is via U-Boot); `ddrbin_tool.py` is only executed normally through its published CLI to edit published parameter keys; license text is kept in `LICENSES/LICENSE.rkbin` and distributed with cached tools.
-- Original project scripts, templates, benchmarks and docs: **MITNC-1.0 (MIT + NO CLAUDE, `LicenseRef-MITNC-1.0`)** (see [`LICENSE`](LICENSE) and [`LICENSES/LICENSE.MITNC-1.0`](LICENSES/LICENSE.MITNC-1.0)). Kernel patches in `patches/kernel/` are derived from GPL-2.0 Linux/BSP code and therefore remain **GPL-2.0** (`LICENSES/LICENSE.GPL-2.0`); GPL-2.0 derivatives cannot be relicensed under MITNC-1.0. Scope details: [`LICENSES/LICENSE-NOTES.md`](LICENSES/LICENSE-NOTES.md).
+Tested on Orange Pi 5 Max (16 GB LPDDR5, 64-bit bus), full image flashed to eMMC. `tinymembench` was the same native binary (GCC 15.2 `-O2`). Baseline: DDR 2750 parameters (2736 MHz actual PLL) without DMC driver or coupled voltage scaling (`center` at default 850 mV). Patched: Rockchip BL31 v1.56 + DMC `performance` (2736 MHz, `center` 875 mV / `mem` 750 mV).
+
+| `tinymembench` metric | Baseline (DMC disabled) | Full patch | Change |
+|---|---|---|---|
+| `C copy backwards` | 9,526.3 MB/s | 12,422.2 MB/s | +30.4% |
+| `standard memcpy` | 10,160.2 MB/s | 13,140.5 MB/s | +29.3% |
+| `standard memset` | 23,328.9 MB/s | 29,948.9 MB/s | +28.4% |
+| `C copy prefetched (64 bytes step)` | 10,171.7 MB/s | 13,670.5 MB/s | +34.4% |
+
+Same-binary `bw_stress` comparison (baseline on BL31 v1.56 + DDR 2750 parameters without DMC driver; R+W combined traffic figures): 2×A76 `libc-memcpy` R+W traffic improved from 20.68 GB/s to **28.44 GB/s (+37.5%)**; completed 60s write-verify passes increased from 4,224 to **5,433 (+28.7%)**, both with **0 data errors**.
+
+Compared with the stock image's `lp5_freq=2400` (4800 MT/s, 38.40 GB/s pin theoretical peak), the official 2750 profile (PLL 2736 MHz, 5472 MT/s) raises the pin theoretical peak to **43.78 GB/s (+14.0%)**.
+
+`tinymembench` `copy` figures report copied bytes per second (roughly half of DRAM R+W traffic). Full methodology, unit conversions, multi-core and non-temporal results are in [`docs/BENCHMARK.md`](docs/BENCHMARK.md) (Chinese).
+
+---
+
+## 8. Upstream updates, references, and licenses
+
+- Rebuilding for new upstream releases, pinning versions (`pin_upstream`), resolving patch conflicts: [`docs/REUSE_NEW_IMAGES.md`](docs/REUSE_NEW_IMAGES.md) (Chinese).
+- Firmware layout and DMC driver protocol details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (Chinese).
+- Third-party/official repositories, pinned commits, URLs, SHA256 hashes and licenses: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `manifest.json`. Maintainers can run `python3 scripts/fetch_upstreams.py --latest --with-kernel-tarball` to resolve upstream HEADs and update `manifest.json`.
+
+### Licenses
+
+- Original project scripts, templates, CI configs, test tools, and docs: **MITNC-1.0 (MIT + NO CLAUDE, `LicenseRef-MITNC-1.0`)** — see `LICENSE` and `LICENSES/LICENSE.MITNC-1.0`.
+- Kernel patches under `patches/kernel/` derive from GPL-2.0 Linux / Rockchip BSP code and remain **GPL-2.0** (`LICENSES/LICENSE.GPL-2.0`).
+- Scope details: [`LICENSES/LICENSE-NOTES.md`](LICENSES/LICENSE-NOTES.md).

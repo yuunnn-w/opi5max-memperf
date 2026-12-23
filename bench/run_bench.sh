@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the Orange Pi 5 Max board itself (as root or with sudo). Does NOT touch /dev/mem.
+# Run memory bandwidth benchmarks and a 60s data-integrity stress test on Orange Pi 5 Max (as root).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,18 +10,18 @@ echo "=== Board / kernel info ==="
 uname -a
 cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
 
-for dc in /sys/class/devfreq/*; do
-  [ -d "$dc" ] || continue
-  echo "devfreq $(basename "$dc"): gov=$(cat "$dc/governor" 2>/dev/null) cur_freq=$(cat "$dc/cur_freq" 2>/dev/null)"
+if [ -d /sys/class/devfreq/dmc ]; then
+  dc=/sys/class/devfreq/dmc
+  echo "DMC devfreq: gov=$(cat "$dc/governor" 2>/dev/null) cur_freq=$(cat "$dc/cur_freq" 2>/dev/null)"
   [ -f "$dc/available_frequencies" ] && echo "  available_frequencies: $(cat "$dc/available_frequencies")"
-done
-
-if [ -r /sys/kernel/debug/clk/clk_summary ]; then
-  echo "=== Relevant clocks ==="
-  grep -E "sclk_dsu|aclkm_dsu|aclk_center_root|scmi_clk_ddr|scmi_clk_npu" /sys/kernel/debug/clk/clk_summary || true
 fi
 
-echo "=== Building stress / benchmark binaries ==="
+if [ -r /sys/kernel/debug/clk/clk_summary ]; then
+  echo "=== DDR clock ==="
+  grep -E "scmi_clk_ddr" /sys/kernel/debug/clk/clk_summary || true
+fi
+
+echo "=== Building stress binary ==="
 gcc -O3 -pthread -o "$BUILD_DIR/bw_stress" "$HERE/bw_stress.c"
 
 # tinymembench: prefer explicit prebuilt binary, then system package, then fetch pinned upstream source
@@ -51,25 +51,31 @@ if ! [ -x "$BUILD_DIR/tinymembench" ] && command -v tinymembench >/dev/null 2>&1
   cp -f "$(command -v tinymembench)" "$BUILD_DIR/tinymembench"
 fi
 
-SAVED_GOV=""
-if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
-  SAVED_GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)
-fi
+declare -a SAVED_PATHS=()
+declare -a SAVED_VALS=()
+for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  [ -f "$g" ] || continue
+  SAVED_PATHS+=("$g")
+  SAVED_VALS+=("$(cat "$g")")
+done
 restore_gov() {
-  if [ -n "$SAVED_GOV" ]; then
-    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$SAVED_GOV" > "$g" 2>/dev/null || true; done
-  fi
+  local i
+  for ((i = 0; i < ${#SAVED_PATHS[@]}; i++)); do
+    echo "${SAVED_VALS[$i]}" > "${SAVED_PATHS[$i]}" 2>/dev/null || true
+  done
 }
-trap restore_gov EXIT
+trap restore_gov EXIT HUP INT TERM
 
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null || true; done
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
+done
 sleep 2
 
-echo "=== 1) bw_stress: multi-core NT/memcpy bandwidth + 60s write-read verify stress ==="
+echo "=== 1) bw_stress: bandwidth + 60s write-read verify stress ==="
 "$BUILD_DIR/bw_stress" 2>&1 | tee "$BUILD_DIR/bw_stress_result.txt"
 
 if [ -x "$BUILD_DIR/tinymembench" ]; then
-  echo "=== 2) tinymembench: bandwidth section (stops cleanly after bandwidth table completes) ==="
+  echo "=== 2) tinymembench: bandwidth section ==="
   : > "$BUILD_DIR/tinymembench_bw.txt"
   stdbuf -oL -eL "$BUILD_DIR/tinymembench" > "$BUILD_DIR/tinymembench_full.txt" 2>&1 &
   TP=$!
@@ -77,11 +83,13 @@ if [ -x "$BUILD_DIR/tinymembench" ]; then
     if grep -q "ARM STNP fill" "$BUILD_DIR/tinymembench_full.txt" 2>/dev/null; then
       break
     fi
+    if ! kill -0 "$TP" 2>/dev/null; then
+      break
+    fi
     sleep 1
   done
   kill "$TP" 2>/dev/null || true
-  sleep 1
-  pkill -x tinymembench 2>/dev/null || true
+  wait "$TP" 2>/dev/null || true
   sed -n '/Memory bandwidth tests/,/Memory latency test/p' "$BUILD_DIR/tinymembench_full.txt" | tee "$BUILD_DIR/tinymembench_bw.txt"
 else
   echo "tinymembench not available (install with 'sudo apt install tinymembench' or set TINYMEMPREBUILT=/path/to/tinymembench)."

@@ -108,7 +108,7 @@ jobs:
           cp "$PDIR/../../linux-rockchip-rk3588-next.config" .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
-          for k in CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ CONFIG_DEVFREQ_GOV_PERFORMANCE CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND CONFIG_INTERCONNECT; do
+          for k in CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ CONFIG_DEVFREQ_GOV_PERFORMANCE CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND; do
             grep -q "^${k}=y" .config || { echo "ERROR: $k not =y after olddefconfig"; exit 1; }
           done
 

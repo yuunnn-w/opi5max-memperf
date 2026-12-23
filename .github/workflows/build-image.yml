@@ -19,7 +19,7 @@ name: build-image
           - trixie
         default: resolute
       image_variant:
-        description: 'Image variant (default desktop = Ubuntu desktop image for Release)'
+        description: 'Image variant to build (desktop = Ubuntu desktop GNOME image)'
         type: choice
         options:
           - desktop
@@ -45,8 +45,7 @@ name: build-image
 permissions:
   contents: write
 
-# Resource-saving rule: never queue multiple multi-hour stale builds. A new push/dispatch cancels any
-# still-running superseded build so at most ONE image build is running at a time (always for the latest trigger).
+# At most one build runs at a time; a newer trigger cancels any superseded in-progress build.
 concurrency:
   group: build-image
   cancel-in-progress: true
@@ -85,7 +84,7 @@ jobs:
             PIN_ARG="no"
           fi
           # build_upstream.sh runs ./build.sh natively as root (loop mount, chroot, debootstrap).
-          # Default variant is desktop (Ubuntu desktop GNOME image) for Release distribution. Applies to push and repository_dispatch too.
+          # Default image variant is desktop for all trigger events.
           sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
             bash scripts/build_upstream.sh \
               --repo-root "${GITHUB_WORKSPACE}" \
@@ -98,13 +97,11 @@ jobs:
               --pin-upstream "${PIN_ARG}"
 
       - name: Prepare compressed Release assets (xz, split into <2 GiB parts if needed)
-        # release_assets/ contains ONLY compressed image data (.img.xz or .part-* chunks) + checksums/metadata.
-        # Never puts uncompressed multi-GB .img files into release_assets/.
+        # release_assets/ holds only compressed image data (.img.xz or parts), checksums, and metadata.
         run: python3 scripts/prepare_release_assets.py --dist-dir dist --out-dir release_assets
 
-      - name: Upload lightweight build reports as artifact (save GitHub storage space)
-        # Image binaries are distributed exclusively via GitHub Releases (compressed xz), never duplicated
-        # as raw 9 GB .img files in Actions Artifacts, to minimize GitHub storage usage.
+      - name: Upload build reports artifact
+        # Image binaries are distributed via Releases; Artifacts only keep small reports.
         uses: actions/upload-artifact@v4
         with:
           name: build-reports-${{ inputs.image_variant || 'desktop' }}-run${{ github.run_number }}
@@ -128,7 +125,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           TITLE="Orange Pi 5 Max memperf ${{ inputs.image_variant || 'desktop' }} ${{ inputs.release || 'resolute' }} ($(date -u +%Y-%m-%d))"
 
-          # Create as draft so users never see a half-uploaded release; publish only after all compressed assets are up.
+          # Create as draft, upload all assets, then publish.
           gh release create "$TAG" --draft --title "$TITLE" --notes-file release_assets/RELEASE_NOTES.md
           gh release upload "$TAG" release_assets/* --clobber
           gh release edit "$TAG" --draft=false --latest

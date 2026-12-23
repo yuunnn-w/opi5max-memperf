@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
-"""Watch an external upstream repo (default orangepi-xunlong/orangepi-build) WITHOUT GitHub Actions cron.
+"""Dispatch a repository event when an upstream repository branch advances (no GitHub Actions cron).
 
-GitHub Actions cannot natively subscribe to `push` events on another independent repository.
-This script bridges that gap without burning GitHub Actions minutes on schedule runs:
-  1. Runs `git ls-remote` to get the latest commit of the upstream branch (one lightweight network call).
-  2. Compares it with a baseline stored in a GitHub Actions repository variable (ORANGEPI_BUILD_LAST_SHA),
-     so nothing is committed back to git (avoiding trigger loops).
-  3. If unchanged: exits immediately (NO workflow triggered, zero CI resources used).
-  4. If changed: sends a single `repository_dispatch` event (`event_type=orangepi-build-updated`) via `gh api`,
-     which triggers our workflows listening on `repository_dispatch: types: [orangepi-build-updated]`.
-     Only after a successful dispatch is the stored baseline SHA updated.
+GitHub Actions cannot natively subscribe to push events of an external repository.
+This helper bridges external checks to repository_dispatch (`event_type=orangepi-build-updated`):
 
-First run (when the baseline variable does not exist yet): records current upstream SHA as baseline and does NOT
-trigger a build (prevents accidental builds on setup). Use --dry-run to inspect without writing anything.
+1. Queries `git ls-remote` for the upstream branch HEAD.
+2. Compares it with the GitHub Actions repository variable ORANGEPI_BUILD_LAST_SHA
+   (stored in a repository variable rather than committed back, avoiding trigger loops).
+3. If unchanged: exits without triggering any workflow.
+4. If changed: sends one repository_dispatch via `gh api` and updates the variable on success.
+
+First run (variable missing): records the current upstream SHA as baseline without dispatching.
 
 Usage:
-  python3 scripts/check_upstream_dispatch.py --dry-run          # read-only check, no side effects
-  python3 scripts/check_upstream_dispatch.py                    # check once & dispatch only if changed
-  # Optional: run it every 30-60 minutes on YOUR OWN machine (Windows Task Scheduler / Linux cron), e.g.:
-  #   Windows Task Scheduler action:
-  #     python C:\\path\\to\\repo\\scripts\\check_upstream_dispatch.py
-  #   Linux cron:
-  #     */30 * * * * cd /path/to/repo && /usr/bin/python3 scripts/check_upstream_dispatch.py >> /tmp/upstream_watch.log 2>&1
+  python3 scripts/check_upstream_dispatch.py --dry-run   # read-only check
+  python3 scripts/check_upstream_dispatch.py             # dispatch only if changed
 """
 
 from __future__ import annotations

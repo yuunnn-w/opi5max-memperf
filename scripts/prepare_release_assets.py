@@ -86,9 +86,12 @@ def main() -> int:
     else:
         reassemble = f"xz -d {img.name}.xz"
 
+    ddr_mode = prov.get("options", {}).get("ddr_mode", "2750")
+    ddr_desc = "Rockchip official LPDDR5 2750 parameter profile" if ddr_mode == "2750" else "upstream default DDR parameters"
+
     notes = f"""## opi5max-memperf Orange Pi 5 Max image
 
-Built automatically from upstream `orangepi-xunlong/orangepi-build` with native `userpatches` overlay, Rockchip official BL31, and DDR 2750 profile.
+Built automatically from upstream `orangepi-xunlong/orangepi-build` with native `userpatches` overlay and Rockchip official BL31 ({ddr_desc}).
 
 - Image variant: `{prov.get('options', {}).get('image_variant', 'desktop')}`
 - Ubuntu release: `{prov.get('options', {}).get('release', 'resolute')}`
@@ -113,14 +116,14 @@ Built automatically from upstream `orangepi-xunlong/orangepi-build` with native 
    sha256sum -c raw_image_sha256.txt
    ```
 
-3. Flash to eMMC (e.g. RKDevTool in MaskROM/Loader mode) or microSD card, boot Orange Pi 5 Max, then verify (as root):
+4. Flash to eMMC (e.g. RKDevTool in MaskROM/Loader mode) or microSD card, boot Orange Pi 5 Max, then verify (as root):
 
    ```bash
    cat /sys/class/devfreq/dmc/cur_freq
    grep scmi_clk_ddr /sys/kernel/debug/clk/clk_summary
    ```
 
-   Expected under `performance` governor (or loaded under `simple_ondemand`): DDR around 2.736 GHz (`2736000000` Hz).
+   Expected with the default `performance` governor: `2736000000` Hz (2.736 GHz). Under `simple_ondemand`, frequency scales between 528 MHz and 2736 MHz with load.
 """
     (assets / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
 

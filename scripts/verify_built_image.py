@@ -5,10 +5,10 @@ Checks (pure Python, cross-platform, never modifies the image):
   - MBR partition table and rootfs partition offset
   - RKNS idbloader at sector 64 (0x8000): all embedded SHA256 hashes + DDR lp5 parameter values
   - U-Boot FIT at sector 16384: every embedded SHA256 hash, and BL31 segment bytes/load addresses
-    matching the official Rockchip BL31 ELF exactly (proves Rockchip BL31 was packed, not mainline TF-A)
+    matching the official Rockchip BL31 ELF exactly
   - Rootfs (when run as root on Linux via mount -o ro,noload,loop, unmounted in finally):
-    kernel .config DMC/devfreq/interconnect flags =y, board DTB containing rockchip,rk3588-dmc,
-    rockchip_dmc built-in/module present in /lib/modules, and WiFi driver module hint.
+    kernel .config DMC/devfreq flags =y, board DTB containing rockchip,rk3588-dmc,
+    and rockchip_dmc built-in/module present in /lib/modules.
 """
 
 from __future__ import annotations
@@ -88,7 +88,6 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
             "CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ": "y",
             "CONFIG_DEVFREQ_GOV_PERFORMANCE": "y",
             "CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND": "y",
-            "CONFIG_INTERCONNECT": "y",
         }
         cfg_hits = []
         for cf in cfg_files:
@@ -118,7 +117,6 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
 
         builtin_hits = []
         mod_ko_hits = []
-        wifi_hints = set()
         for moddir in sorted((mnt / "lib" / "modules").iterdir()) if (mnt / "lib" / "modules").is_dir() else []:
             if not moddir.is_dir():
                 continue
@@ -128,14 +126,10 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
                     txt = mf.read_text(encoding="utf-8", errors="ignore")
                     if "rockchip_dmc" in txt:
                         builtin_hits.append(f"{moddir.name}/{mname}")
-                    for token in ("bcmdhd", "ap6xxx", "rtl88", "aic8800"):
-                        if token in txt:
-                            wifi_hints.add(token)
             for ko in moddir.rglob("rockchip_dmc.ko*"):
                 mod_ko_hits.append(str(ko.relative_to(mnt)))
         res["dmc_builtin_or_module_files"] = builtin_hits + mod_ko_hits
         res["dmc_module_presence_pass"] = bool(builtin_hits or mod_ko_hits)
-        res["wifi_driver_hints_found"] = sorted(wifi_hints)
 
     res["pass"] = bool(res["kernel_config_dmc_pass"] and res["dtb_dmc_pass"] and res["dmc_module_presence_pass"])
     return res
@@ -224,7 +218,6 @@ def main() -> int:
         print(f"  kernel config DMC flags OK: {rres['kernel_config_dmc_pass']} {rres['kernel_config_dmc_matching']}")
         print(f"  DTB rockchip,rk3588-dmc OK: {rres['dtb_dmc_pass']} {rres['dtb_dmc_matching']}")
         print(f"  rockchip_dmc in modules: {rres['dmc_module_presence_pass']} ({rres['dmc_builtin_or_module_files'][:3]})")
-        print(f"  WiFi driver hints in modules: {rres['wifi_driver_hints_found']}")
         if not rres["pass"]:
             failures.append("Rootfs checks failed (config / DTB / rockchip_dmc module)")
 

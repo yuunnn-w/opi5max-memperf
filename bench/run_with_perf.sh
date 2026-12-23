@@ -1,32 +1,31 @@
 #!/usr/bin/env bash
-# Run a memory-bandwidth-sensitive command temporarily with CPU cpufreq governor set to performance
-# (or a chosen governor), then restore the original governors on exit, error or signal.
-#
-# Usage on Orange Pi 5 Max (root or sudo):
-#   sudo bash bench/run_with_perf.sh -- ./my_bandwidth_app arg1 arg2
-#   sudo bash bench/run_with_perf.sh --cpus 4-7 -- taskset -c 4-7 ./my_app   # also pins to A76 cores
-#   sudo bash bench/run_with_perf.sh --governor performance --cpus 4-7 -- ./my_app
-#
-# Why: on RK3588 cpufreq-dt, default `ondemand` drops clocks in idle gaps and degrades short/bursty memory
-# bandwidth by ~45-60% (measured with fixed-work bursts). `schedutil` does not fix this. Sustained loops
-# ramp up under ondemand and show no difference. This wrapper never modifies files permanently.
+# Run a command temporarily with a chosen CPU cpufreq governor (default: performance) and restore on exit.
 set -euo pipefail
 
 GOV="performance"
 CPUS=""
+
+usage() {
+  cat >&2 <<EOF
+Usage: $0 [--governor GOV] [--cpus LIST] -- <command> [args...]
+
+Options:
+  -g, --governor GOV  CPU governor to apply temporarily (default: performance)
+  -c, --cpus LIST     CPU list to pass to taskset, e.g. 4-7 for the A76 cores (default: no pinning)
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -g|--governor) GOV="$2"; shift 2 ;;
     -c|--cpus) CPUS="$2"; shift 2 ;;
     --) shift; break ;;
-    -h|--help)
-      sed -n '2,14p' "$0"
-      exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) break ;;
   esac
 done
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 [--governor performance] [--cpus 4-7] -- <command> [args...]" >&2
+  usage
   exit 2
 fi
 
@@ -62,7 +61,7 @@ for p in "${SAVED_PATHS[@]}"; do
   fi
 done
 
-echo "[run_with_perf] set CPU governor=$GOV temporarily (cpus=${CPUS:-unchanged})" >&2
+echo "[run_with_perf] CPU governor=$GOV, cpus=${CPUS:-unchanged}" >&2
 if [[ -n "$CPUS" ]]; then
   command -v taskset >/dev/null 2>&1 || { echo "taskset not found (install util-linux)" >&2; exit 1; }
   taskset -c "$CPUS" "$@"

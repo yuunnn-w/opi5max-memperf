@@ -106,7 +106,7 @@
     },
     {
       "id": "orangepi-kernel-tarball",
-      "name": "Orange Pi linux-orangepi orange-pi-7.3 source tarball (optional fast patch-check input; full image builds fetch kernel via orangepi-build itself)",
+      "name": "Orange Pi linux-orangepi orange-pi-7.3 source tarball (optional input for check-patches CI; full image builds fetch kernel via orangepi-build)",
       "kind": "optional_kernel_tarball",
       "upstream_repo": "https://github.com/orangepi-xunlong/linux-orangepi",
       "upstream_branch": "orange-pi-7.3",
@@ -135,7 +135,7 @@
       "sha256": "52dbac3e83e4f7ab7b8fb6c8a75a2e6b6d34e2f4e0d70d8b8b14d1d5c94a2d07",
       "sha256_note": "Reference only; orangepi-build downloads and verifies its own toolchain automatically during build.",
       "license": "GPL-3.0 with GCC Runtime Library Exception",
-      "role": "Toolchain used in original manual verification builds; normal builds use orangepi-build's built-in toolchain management."
+      "role": "Reference cross toolchain version only; normal builds use orangepi-build's built-in toolchain management."
     }
   ]
 }

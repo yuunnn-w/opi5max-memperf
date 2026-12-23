@@ -9,7 +9,7 @@ Sources:
     full image builds fetch kernel source directly through orangepi-build's own fetch_from_repo).
 
 Usage:
-  python scripts/fetch_upstreams.py [--proxy http://127.0.0.1:7890] [--with-kernel-tarball]
+  python scripts/fetch_upstreams.py [--proxy <url>] [--with-kernel-tarball]
   python scripts/fetch_upstreams.py --latest --with-kernel-tarball   # resolve branch HEADs and update manifest.json
 """
 

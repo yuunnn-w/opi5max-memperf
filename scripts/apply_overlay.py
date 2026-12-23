@@ -90,16 +90,17 @@ def merge_kernel_config(upstream_text: str, fragment_text: str) -> tuple[str, di
 
 def posix_abs_no_space(p: Path) -> str:
     s = str(p.resolve()).replace("\\", "/")
-    if re.search(r"[\s'\"$`\\]", s):
+    if not s.isascii() or re.search(r"[\s'\"$`\\]", s):
         raise ValueError(
-            f"Path contains whitespace or shell metacharacters and cannot safely go into UBOOT_TARGET_MAP: {s}\n"
-            "Clone/build in a plain ASCII directory without spaces (e.g. /root/opi5-memperf or /tmp/...)."
+            f"Path must be pure ASCII without whitespace or shell metacharacters for UBOOT_TARGET_MAP: {s}\n"
+            "Place the checkout and BL31 in an ASCII path without spaces (e.g. /root/opi5-memperf or /tmp/...), "
+            "or use scripts/build.py which stages automatically into an ASCII directory."
         )
     return s
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    r = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and r.returncode != 0:
         raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{r.stdout}\n{r.stderr}")
     return r
@@ -123,7 +124,7 @@ def main() -> int:
     ap.add_argument("--kernel-config", default="linux-rockchip-rk3588-next", help="Upstream kernel config basename (without .config)")
     ap.add_argument("--kernel-patch-dir", default="rockchip-rk3588-next", help="userpatches/kernel/<dir> patch directory name (KERNELPATCHDIR)")
     ap.add_argument("--release", default="resolute", choices=["resolute", "trixie", "noble", "jammy"])
-    ap.add_argument("--image-variant", default="server", choices=["server", "minimal", "desktop"])
+    ap.add_argument("--image-variant", default="desktop", choices=["server", "minimal", "desktop"])
     ap.add_argument("--use-ccache", default="yes", choices=["yes", "no"])
     args = ap.parse_args()
 

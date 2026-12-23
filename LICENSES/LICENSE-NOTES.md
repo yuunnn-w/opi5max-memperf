@@ -1,8 +1,8 @@
 # License scope notes for opi5max-memperf
 
 1. **Original project code, scripts, CI workflows, overlay templates, and documentation**
-   (including `scripts/`, `overlay/`, `.github/workflows/`, `bench/run_bench.sh`,
-   `bench/bw_stress.c`, `bench/bw_clean.c`, and `README*.md` / `docs/*.md` written for this project)
+   (including `scripts/`, `overlay/`, `.github/workflows/`, `bench/`,
+   and `README*.md` / `docs/*.md` written for this project)
    are licensed under the **MIT + NO CLAUDE License (MITNC-1.0)**
    (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). The full license text is in the top-level
    `LICENSE` file and `LICENSES/LICENSE.MITNC-1.0`.
