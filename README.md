@@ -72,10 +72,10 @@ opi5max-memperf/
 
 ### 3.1 `check-patches`（快速检查，通常 5–15 分钟）
 
-触发方式：
-- 推送到 `main`/`master`、提交 PR 自动触发；
-- 每周一 `04:23 UTC` 定时运行（上游内核变了导致补丁冲突时提前报警）；
-- 在 Actions 页面手动 `Run workflow`（可选 `pin_upstream` 用固定 commit 测，或填 `ob_ref` 指定 `orangepi-build` 分支/commit）。
+触发方式（**已按用户要求去掉所有 `schedule` 定时触发和 `pull_request` 触发**）：
+- 本仓库 **`main` 主分支有 `push`** 时触发；
+- 收到 **`repository_dispatch`** 事件（`event_type = orangepi-build-updated`，即“上游 `orangepi-build` 有变动”通知）时触发；
+- 保留手动 **`workflow_dispatch`** 入口备用（只在你手动点击时运行，不占自动资源）。
 
 每一步做什么：
 1. 安装 `patchutils`（`lsdiff`）、`gcc-aarch64-linux-gnu`、`device-tree-compiler` 等；
@@ -92,14 +92,39 @@ opi5max-memperf/
 - **每次构建成功后自动新建并发布一份 Release**，附件只包含**压缩后的镜像**（`xz -T0 -2` 压缩的 `.img.xz`；若超过 GitHub Release 单资产 **2 GiB** 硬上限，自动切成 **1.9 GB** 大小的 `*.part-0001` 等分卷，**每个分卷都小于 2 GiB 可直接下载**）以及校验与溯源文本文件（`SHA256SUMS.txt`、`raw_image_sha256.txt`、`provenance.json`、含重组/解压/烧录步骤的 `RELEASE_NOTES.md`）。**Release 里绝不放未压缩的 9 GB `.img`**。发布流程采用“先建草稿 → 传完所有压缩附件 → 转为正式发布并设为 `--latest`”，下载者不会碰到只传了一半的 Release。
 - **自动清理只保留最近两份已发布 Release**：发布成功后立即运行 `scripts/prune_releases.py`，按创建时间只保留最新 **2** 份已发布的 `memperf-` 前缀 Release，删除更老 Release 及其大附件以节约 GitHub 存储空间（只删 Release 资产，不删除 git tag/commit 引用；**不会动草稿 Release 或任何非 `memperf-` 前缀的手动 Release**，且本次刚发布的 tag 强制保护必留）。
 
-触发方式：
-- **手动触发**：Actions → `build-image` → `Run workflow`：
+触发方式（**已去掉每日定时 `schedule`**）：
+- **本仓库 `main` 主分支 `push`**：主分支有推送时触发（新推送会取消正在跑的旧构建，见下方并发省资源规则）。
+- **`repository_dispatch`（上游 `orangepi-build` 变动通知）**：收到 `event_type=orangepi-build-updated` 时触发。
+- **手动 `workflow_dispatch`**：Actions → `build-image` → `Run workflow`（备用入口），可选参数：
   - `image_variant`：`desktop`（**默认**）/ `server` / `minimal`
-  - `release`：`resolute`（默认，对应官方 Ubuntu resolute 桌面镜像）或 `trixie`
+  - `release`：`resolute`（默认）或 `trixie`
   - `ddr`：`2750`（默认官方最高档）或 `stock`
   - `pin_upstream`：`false`（默认跟踪上游最新分支）；`true` 锁定 `manifest.json` 固定 commit
-  - `publish_release`：`true`（**默认开启**，发布 Release 并清理只留最新两份）；取消勾选则只构建和上传轻量报告不发 Release
-- **每日定时**：每天 `03:37 UTC` 自动构建一次最新上游 **Ubuntu 桌面版（DDR 2750）** 镜像，发布 Release 并自动清理只留最近两份。
+  - `publish_release`：`true`（默认）；手动设为 `false` 则只构建不发 Release（`push` 和 `repository_dispatch` 自动触发在构建成功后默认都会发 Release）
+
+**并发省资源规则**：`build-image` 设置了 `concurrency: group: build-image, cancel-in-progress: true`——**同一时刻最多只有一份镜像构建在运行，绝不排队堆积多份几小时的过期构建**。如果上一次构建还没跑完就又来了新的 `main` 推送或上游变动通知，会自动取消正在跑的旧构建、立即开始最新触发的构建。
+
+**上游 `orangepi-build` 变动如何在不设 GitHub 定时的前提下触发？**
+GitHub Actions 平台**不能原生直接监听另一个独立仓库（`orangepi-xunlong/orangepi-build`）的 push 事件**；而且在 GitHub 端完全不用 `schedule` 定时器时，必须由外部发一个通知事件给本仓库。因此本项目采用官方标准的 **`repository_dispatch`** 机制，并提供脚本 `scripts/check_upstream_dispatch.py` 来发通知：
+1. 脚本执行一次 `git ls-remote` 查询上游 `next` 分支最新 commit（几百毫秒完成，自动兼容系统代理），与存在 GitHub Actions 仓库变量 `ORANGEPI_BUILD_LAST_SHA` 中的上次 commit 对比（存变量而不是提交回 git，避免“提交状态又触发 push”的死循环）。
+2. **上游没变**：直接退出，**0 次 GitHub CI 触发、0 资源消耗**。
+3. **上游变了**：发一次 `repository_dispatch`（`event_type=orangepi-build-updated`）给本仓库，触发上面的 `build-image`（和 `check-patches`）开始构建，成功后再更新变量里的基线 commit。
+4. **首次运行**（变量不存在）：只把当前上游 commit 记为基线，**不会误触发构建**。
+
+用法：
+```bash
+# 只读检查（不写远端变量、不触发任何构建），用于先测试：
+python3 scripts/check_upstream_dispatch.py --dry-run
+
+# 手动查一次上游变了没（变了才触发 CI）：
+python3 scripts/check_upstream_dispatch.py
+
+# 想自动盯着上游变动、又完全不占用 GitHub Actions 定时 runner 资源：
+# 把上面第二条命令加到你“自己电脑或服务器”的定时任务里（例如 Windows 任务计划程序或 Linux cron 每 30–60 分钟跑一次）。
+# 每次运行只是做一次 git ls-remote 查询（不占任何 GitHub runner），只有上游真的更新时才唤醒 GitHub CI。
+```
+Windows 任务计划程序动作示例：`程序 = python`，`参数 = "D:\...\opi5max-memperf\scripts\check_upstream_dispatch.py"`（注意本机 `git`/`gh` 需要已登录；脚本会自动使用系统代理，也可用 `--proxy` 指定）。
+如果自己有公网 webhook 转发服务（如 Hookdeck / 自建网关订阅上游 GitHub webhook），也可以直接向 `POST https://api.github.com/repos/<owner>/<repo>/dispatches` 发送 `{"event_type": "orangepi-build-updated"}` 来触发，无需跑轮询脚本。
 
 **产物与存储占用控制：**
 - **GitHub Release（唯一的镜像下载入口，最多 2 份压缩镜像）**：`*.img.xz`（或 `*.part-0001` 等分卷）+ 校验/溯源文件。下载多个分卷时在 Linux 下执行 `LC_ALL=C cat 文件名.img.xz.part-* > 镜像.img.xz && xz -d 镜像.img.xz`，再按 `raw_image_sha256.txt` 校验原始镜像 SHA256（Release Notes 里也附了现成命令）。

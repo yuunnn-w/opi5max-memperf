@@ -2,8 +2,9 @@ name: check-patches
 
 'on':
   push:
-    branches: [main, master]
-  pull_request:
+    branches: [main]
+  repository_dispatch:
+    types: [orangepi-build-updated]
   workflow_dispatch:
     inputs:
       pin_upstream:
@@ -14,8 +15,6 @@ name: check-patches
         description: 'orangepi-build branch or commit SHA to test against'
         type: string
         default: 'next'
-  schedule:
-    - cron: '23 4 * * 1'   # Weekly: Monday 04:23 UTC — early warning when upstream moves
 
 permissions:
   contents: read

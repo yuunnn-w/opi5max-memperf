@@ -19,11 +19,10 @@
    - 若变红：看日志是补丁冲突还是编译报错，按本文第 3 节处理。
 3. 打开 **Actions → `build-image`**，点击 `Run workflow`：
    - `release`: `resolute`（与官方 `ubuntu_resolute` 镜像对应）或 `trixie`
-   - `image_variant`: `server`（默认，构建快、体积小）/ `minimal` / `desktop`
+   - `image_variant`: `desktop`（**默认**，Ubuntu 桌面版，用于 Release 压缩镜像）/ `server` / `minimal`
    - `ddr`: `2750`（默认，官方最高 LPDDR5 参数档）或 `stock`
    - `pin_upstream`: 不勾（跟踪最新分支 HEAD）；想复现固定基线时勾选
-   - `publish_release`: 勾选则构建完成后自动发布到滚动 Release `memperf-latest`
-4. 也可以在仓库设置里保持 **`build-image` 每天 03:37 UTC 定时构建**（已在 workflow 中配好 `schedule`），每日自动产出最新上游镜像，产物在 Actions 的 **Artifacts** 和 **Release `memperf-latest`** 中下载。
+   - `publish_release`: 默认勾选，构建完成后自动发布压缩镜像到新的 Release 并清理只保留最近 2 份
 
 ### 方式 B：本地 Windows + WSL2（Ubuntu）一键构建
 
@@ -31,7 +30,7 @@
 
 ```powershell
 # 在工作区目录运行（仓库路径可以含中文，build.py 会自动用纯 ASCII 暂存目录和 WSL 原生 ext4 目录构建）
-C:/ProgramData/anaconda3/python scripts/build.py --release resolute --image-variant server --ddr 2750
+C:/ProgramData/anaconda3/python scripts/build.py --release resolute --image-variant desktop --ddr 2750
 ```
 
 如需代理（例如本机 `7890` 端口代理）：

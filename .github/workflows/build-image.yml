@@ -1,6 +1,10 @@
 name: build-image
 
 'on':
+  push:
+    branches: [main]
+  repository_dispatch:
+    types: [orangepi-build-updated]
   workflow_dispatch:
     inputs:
       ob_ref:
@@ -37,15 +41,15 @@ name: build-image
         description: 'Publish compressed image to a new GitHub Release and prune old releases (keep latest 2)'
         type: boolean
         default: true
-  schedule:
-    - cron: '37 3 * * *'   # Daily at 03:37 UTC: build latest upstream desktop image, publish Release, keep only 2 releases
 
 permissions:
   contents: write
 
+# Resource-saving rule: never queue multiple multi-hour stale builds. A new push/dispatch cancels any
+# still-running superseded build so at most ONE image build is running at a time (always for the latest trigger).
 concurrency:
   group: build-image
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -81,7 +85,7 @@ jobs:
             PIN_ARG="no"
           fi
           # build_upstream.sh runs ./build.sh natively as root (loop mount, chroot, debootstrap).
-          # Default variant is desktop (Ubuntu desktop GNOME image) for Release distribution.
+          # Default variant is desktop (Ubuntu desktop GNOME image) for Release distribution. Applies to push and repository_dispatch too.
           sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
             bash scripts/build_upstream.sh \
               --repo-root "${GITHUB_WORKSPACE}" \
@@ -115,7 +119,7 @@ jobs:
 
       - name: Publish new GitHub Release with compressed image
         id: rel
-        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.publish_release) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -130,7 +134,7 @@ jobs:
           gh release edit "$TAG" --draft=false --latest
 
       - name: Prune old releases (keep only the latest 2 published releases)
-        if: ${{ success() && (github.event_name == 'schedule' || inputs.publish_release) }}
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.publish_release) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/prune_releases.py --keep 2 --keep-tag "${{ steps.rel.outputs.tag }}"
