@@ -1,0 +1,141 @@
+{
+  "manifest_version": 2,
+  "project": "opi5max-memperf",
+  "description": "Upstream source/resource provenance for opi5max-memperf. No third-party source archives or binary blobs are committed to git; scripts fetch them into .cache/upstream/ and verify SHA256.",
+  "upstream_repos": {
+    "orangepi_build": {
+      "repo": "https://github.com/orangepi-xunlong/orangepi-build",
+      "branch": "next",
+      "pinned_ref": "ac0392d903a0a0fefd4efbb86435535e8e2a47bb",
+      "license": "GPL-2.0",
+      "notes": "Upstream build framework. Kernel source itself is fetched by orangepi-build via fetch_from_repo from orangepi_kernel below."
+    },
+    "orangepi_kernel": {
+      "repo": "https://github.com/orangepi-xunlong/linux-orangepi",
+      "branch": "orange-pi-7.3",
+      "pinned_ref": "1859415fbd180a563a2b4b11e6a9247c2d25ebbf",
+      "kernel_version_observed": "7.3.8",
+      "tarball_url_template": "https://codeload.github.com/orangepi-xunlong/linux-orangepi/tar.gz/{ref}",
+      "license": "GPL-2.0 WITH Linux-syscall-note"
+    },
+    "rockchip_kernel": {
+      "repo": "https://github.com/rockchip-linux/kernel.git",
+      "branch": "develop-6.1",
+      "pinned_ref": "77168c8d5ab82399f65a80e9f807b50ba37cf483",
+      "license": "GPL-2.0"
+    },
+    "rockchip_rkbin": {
+      "repo": "https://github.com/rockchip-linux/rkbin",
+      "branch": "master",
+      "pinned_ref": "3e288fe814e059dd06833495f845cab04ac20a5c",
+      "license": "Rockchip rkbin proprietary license (see LICENSES/LICENSE.rkbin)"
+    },
+    "tinymembench": {
+      "repo": "https://github.com/ssvb/tinymembench",
+      "branch": "master",
+      "pinned_ref": "a2cf6d7e382e3aea1eb39173174d9fa28cad15f3",
+      "tarball_url_template": "https://codeload.github.com/ssvb/tinymembench/tar.gz/{ref}",
+      "license": "MIT-like (see LICENSES/LICENSE.tinymembench)"
+    }
+  },
+  "resources": [
+    {
+      "id": "bl31-rockchip-v1.56",
+      "name": "Rockchip official BL31 v1.56 ELF (rk3588_bl31_v1.56.elf)",
+      "kind": "raw_file",
+      "upstream_repo": "https://github.com/rockchip-linux/rkbin",
+      "upstream_branch": "master",
+      "pinned_ref": "3e288fe814e059dd06833495f845cab04ac20a5c",
+      "upstream_path": "bin/rk35/rk3588_bl31_v1.56.elf",
+      "url": "https://raw.githubusercontent.com/rockchip-linux/rkbin/3e288fe814e059dd06833495f845cab04ac20a5c/bin/rk35/rk3588_bl31_v1.56.elf",
+      "local_cache": ".cache/upstream/rkbin/rk3588_bl31_v1.56.elf",
+      "sha256": "2864c2fc36333e03e7e3fe6459225d320d310850b4ac7620d1f3601efb7d4a9b",
+      "size_bytes": 365344,
+      "license": "Rockchip rkbin LICENSE",
+      "role": "Replaces upstream next branch mainline TF-A BL31 via UBOOT_TARGET_MAP BL31=<elf> in userpatches/lib.config (Rockchip proprietary BL31 integrates BL31/OP-TEE and DDR SMC services required by Rockchip BL31 DDR SMC interface)."
+    },
+    {
+      "id": "ddrbin-tool",
+      "name": "Rockchip official ddrbin_tool.py v1.35",
+      "kind": "raw_file",
+      "upstream_repo": "https://github.com/rockchip-linux/rkbin",
+      "upstream_branch": "master",
+      "pinned_ref": "3e288fe814e059dd06833495f845cab04ac20a5c",
+      "upstream_path": "tools/ddrbin_tool.py",
+      "url": "https://raw.githubusercontent.com/rockchip-linux/rkbin/3e288fe814e059dd06833495f845cab04ac20a5c/tools/ddrbin_tool.py",
+      "local_cache": ".cache/upstream/rkbin-tools/ddrbin_tool.py",
+      "sha256": "1edfd0cbfed0f7650523d03881822015ba1301bb412629d54b2fca892eea86a7",
+      "size_bytes": 214935,
+      "license": "Rockchip rkbin LICENSE",
+      "role": "Official tool to dump/patch LPDDR5 parameters inside the DDR init blob without disassembly."
+    },
+    {
+      "id": "rkbin-license",
+      "name": "Rockchip rkbin LICENSE file",
+      "kind": "raw_file",
+      "upstream_repo": "https://github.com/rockchip-linux/rkbin",
+      "upstream_branch": "master",
+      "pinned_ref": "3e288fe814e059dd06833495f845cab04ac20a5c",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/rockchip-linux/rkbin/3e288fe814e059dd06833495f845cab04ac20a5c/LICENSE",
+      "local_cache": ".cache/upstream/rkbin/LICENSE",
+      "sha256": "1b3cfbd212ef0e645b34aa6beee07343ce954a4f512338f12317ab297a9c9829",
+      "size_bytes": 1359,
+      "license": "Rockchip rkbin LICENSE",
+      "role": "License text distributed alongside cached rkbin files and referenced in THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "id": "rockchip-bsp-kernel-ref",
+      "name": "Rockchip official BSP kernel develop-6.1 reference source files (SIP headers + rockchip_dmc driver)",
+      "kind": "git_sparse_ref",
+      "upstream_repo": "https://github.com/rockchip-linux/kernel.git",
+      "upstream_branch": "develop-6.1",
+      "pinned_ref": "77168c8d5ab82399f65a80e9f807b50ba37cf483",
+      "cache_dir": ".cache/upstream/rockchip-kernel-develop-6.1",
+      "sparse_paths": [
+        "include/linux/rockchip/rockchip_sip.h",
+        "include/soc/rockchip/rockchip_sip.h",
+        "drivers/devfreq/rockchip_dmc.c",
+        "drivers/devfreq/rockchip_dmc_common.c",
+        "drivers/devfreq/Kconfig",
+        "drivers/devfreq/Makefile",
+        "arch/arm64/boot/dts/rockchip/rk3588s.dtsi"
+      ],
+      "license": "GPL-2.0",
+      "role": "Fetched from Rockchip official kernel repository (not Orange Pi fork) to cross-check SMC function IDs, DRAM subcommand IDs, share_params ABI layout, and BSP DMC behavior in CI."
+    },
+    {
+      "id": "orangepi-kernel-tarball",
+      "name": "Orange Pi linux-orangepi orange-pi-7.3 source tarball (optional fast patch-check input; full image builds fetch kernel via orangepi-build itself)",
+      "kind": "optional_kernel_tarball",
+      "upstream_repo": "https://github.com/orangepi-xunlong/linux-orangepi",
+      "upstream_branch": "orange-pi-7.3",
+      "pinned_ref": "1859415fbd180a563a2b4b11e6a9247c2d25ebbf",
+      "url": "https://codeload.github.com/orangepi-xunlong/linux-orangepi/tar.gz/1859415fbd180a563a2b4b11e6a9247c2d25ebbf",
+      "local_cache": ".cache/upstream/archives/linux-orangepi-orange-pi-7.3.tar.gz",
+      "sha256": "ef2c0934a9277f27a62888001f19d3b7989e0c21570d66752fefc8959850915b",
+      "size_bytes": 274645083,
+      "license": "GPL-2.0 WITH Linux-syscall-note",
+      "role": "Only downloaded when fetch_upstreams.py --with-kernel-tarball is passed (used by check-patches CI and local smoke builds)."
+    }
+  ],
+  "reference_only": [
+    {
+      "id": "ref-arm-tfa-v2.13.0",
+      "upstream_repo": "https://github.com/ARM-software/arm-trusted-firmware",
+      "pinned_ref": "v2.13.0",
+      "url": "https://github.com/ARM-software/arm-trusted-firmware/tree/v2.13.0",
+      "license": "BSD-3-Clause",
+      "role": "Inspected to confirm mainline TF-A v2.13.0 rk3588 platform code lacks Rockchip proprietary BL31 DDR SMC DRAM_CONFIG/SHARE_MEM handlers and DDR frequency table programming expected by 7.3 devfreq."
+    },
+    {
+      "id": "ref-toolchain-arm-gcc-11.2",
+      "name": "Arm GNU Toolchain 11.2-2022.02 (aarch64-none-linux-gnu-gcc 11.2.1)",
+      "url": "https://developer.arm.com/-/media/Files/downloads/gnu/11.2-2022.02/binrel/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu.tar.xz",
+      "sha256": "52dbac3e83e4f7ab7b8fb6c8a75a2e6b6d34e2f4e0d70d8b8b14d1d5c94a2d07",
+      "sha256_note": "Reference only; orangepi-build downloads and verifies its own toolchain automatically during build.",
+      "license": "GPL-3.0 with GCC Runtime Library Exception",
+      "role": "Toolchain used in original manual verification builds; normal builds use orangepi-build's built-in toolchain management."
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+# opi5max-memperf overlay — sourced by upstream orangepi-build as $USERPATCHES_PATH/lib.config.
+# Sourced in configuration.sh AFTER family/board config and prepare_boot_configuration(),
+# so UBOOT_TARGET_MAP has already been populated.
+
+MEMPERF_BL31_ELF="{{MEMPERF_BL31_ELF}}"
+MEMPERF_KERNEL_COMMIT="{{MEMPERF_KERNEL_COMMIT}}"
+
+if [[ -n "${MEMPERF_BL31_ELF}" ]]; then
+    if [[ ! -f "${MEMPERF_BL31_ELF}" ]]; then
+        echo "[opi5max-memperf] ERROR: BL31 ELF not found: ${MEMPERF_BL31_ELF}" >&2
+        exit 1
+    fi
+    export BL31_PATH="${MEMPERF_BL31_ELF}"
+    case "${UBOOT_TARGET_MAP}" in
+        BL31=*)
+            if [[ "${UBOOT_TARGET_MAP}" == *" "* ]]; then
+                _memperf_rest="${UBOOT_TARGET_MAP#* }"
+                UBOOT_TARGET_MAP="BL31=${MEMPERF_BL31_ELF} ${_memperf_rest}"
+                unset _memperf_rest
+            else
+                UBOOT_TARGET_MAP="BL31=${MEMPERF_BL31_ELF}"
+            fi
+            ;;
+        *)
+            UBOOT_TARGET_MAP="BL31=${MEMPERF_BL31_ELF} ${UBOOT_TARGET_MAP}"
+            ;;
+    esac
+    export UBOOT_TARGET_MAP
+fi
+
+if [[ -n "${MEMPERF_KERNEL_COMMIT}" ]]; then
+    KERNELBRANCH="commit:${MEMPERF_KERNEL_COMMIT}"
+    export KERNELBRANCH
+fi

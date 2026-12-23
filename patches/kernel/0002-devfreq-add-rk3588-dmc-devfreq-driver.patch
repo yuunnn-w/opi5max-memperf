@@ -1,0 +1,765 @@
+diff --git a/drivers/devfreq/Kconfig b/drivers/devfreq/Kconfig
+--- a/drivers/devfreq/Kconfig
++++ b/drivers/devfreq/Kconfig
+@@ -152,6 +152,16 @@
+ 	  It sets the frequency for the memory controller and reads the usage counts
+ 	  from hardware.
+ 
++config ARM_ROCKCHIP_DMC_DEVFREQ
++	tristate "ARM ROCKCHIP RK3588 DMC DEVFREQ Driver"
++	depends on ARCH_ROCKCHIP && HAVE_ARM_SMCCC
++	depends on PM_DEVFREQ
++	select DEVFREQ_EVENT_ROCKCHIP_DFI
++	select PM_DEVFREQ_EVENT
++	help
++	  This adds the DEVFREQ driver for the RK3588 DMC (Dynamic Memory
++	  Controller) using Rockchip BL31 SIP SMC services.
++
+ config ARM_SUN8I_A33_MBUS_DEVFREQ
+ 	tristate "sun8i/sun50i MBUS DEVFREQ Driver"
+ 	depends on ARCH_SUNXI || COMPILE_TEST
+diff --git a/drivers/devfreq/Makefile b/drivers/devfreq/Makefile
+--- a/drivers/devfreq/Makefile
++++ b/drivers/devfreq/Makefile
+@@ -14,6 +14,7 @@
+ obj-$(CONFIG_ARM_IMX8M_DDRC_DEVFREQ)	+= imx8m-ddrc.o
+ obj-$(CONFIG_ARM_MEDIATEK_CCI_DEVFREQ)	+= mtk-cci-devfreq.o
+ obj-$(CONFIG_ARM_RK3399_DMC_DEVFREQ)	+= rk3399_dmc.o
++obj-$(CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ)	+= rockchip_dmc.o
+ obj-$(CONFIG_ARM_SUN8I_A33_MBUS_DEVFREQ)	+= sun8i-a33-mbus.o
+ obj-$(CONFIG_ARM_TEGRA_DEVFREQ)		+= tegra30-devfreq.o
+ 
+diff --git a/drivers/devfreq/rockchip_dmc.c b/drivers/devfreq/rockchip_dmc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/devfreq/rockchip_dmc.c
+@@ -0,0 +1,729 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * RK3588 DMC devfreq driver for kernels with standard mainline devfreq/OPP APIs.
++ *
++ * Implements the Rockchip RK3588 DMC frequency switch protocol via BL31 SIP SMC
++ * (SIP_DRAM_CONFIG / SIP_SHARE_MEM, DDR CM0 + DCF completion IRQ) using standard
++ * dev_pm_opp / devfreq_event / regulator interfaces.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/clk.h>
++#include <linux/cpu.h>
++#include <linux/delay.h>
++#include <linux/devfreq.h>
++#include <linux/devfreq-event.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++
++#define SIP_DRAM_CONFIG				0x82000008UL
++#define SIP_SHARE_MEM				0x82000009UL
++#define SHARE_PAGE_TYPE_DDR			2
++
++#define ROCKCHIP_SIP_CONFIG_DRAM_INIT		0x00
++#define ROCKCHIP_SIP_CONFIG_DRAM_SET_RATE	0x01
++#define ROCKCHIP_SIP_CONFIG_DRAM_GET_STALL_TIME	0x11
++#define ROCKCHIP_SIP_CONFIG_MCU_START		0x0c
++#define ROCKCHIP_SIP_CONFIG_DRAM_GET_VERSION	0x08
++#define ROCKCHIP_SIP_CONFIG_DRAM_POST_SET_RATE	0x09
++#define ROCKCHIP_SIP_CONFIG_DRAM_GET_FREQ_INFO	0x0e
++
++#define SIP_RET_SET_RATE_TIMEOUT		(-6)
++
++#define MAX_FREQ_COUNT				6
++#define RK3588_DMC_MAX_OPP			16
++
++struct share_params {
++	u32 hz;
++	u32 lcdc_type;
++	u32 vop;
++	u32 vop_dclk_mode;
++	u32 sr_idle_en;
++	u32 addr_mcu_el3;
++	u32 wait_flag1;
++	u32 wait_flag0;
++	u32 complt_hwirq;
++	u32 update_drv_odt_cfg;
++	u32 update_deskew_cfg;
++	u32 freq_count;
++	u32 freq_info_mhz[MAX_FREQ_COUNT];
++	u32 wait_mode;
++	u32 vop_scan_line_time_ns;
++};
++
++struct rk3588_dmc_opp {
++	unsigned long freq;
++	struct dev_pm_opp_supply supplies[2];
++};
++
++struct rk3588_dmc_wait_ctrl {
++	wait_queue_head_t wait_wq;
++	int wait_flag;
++	unsigned int wait_time_out_ms;
++	bool wait_en;
++};
++
++struct rk3588_dmc {
++	struct device *dev;
++	struct devfreq *devfreq;
++	struct devfreq_dev_profile profile;
++	struct devfreq_simple_ondemand_data ondemand_data;
++	struct devfreq_event_dev *edev;
++	struct regulator *center_reg;
++	struct regulator *mem_reg;
++	struct mutex lock;
++	struct clk *dmc_clk;
++	struct pm_qos_request pm_qos;
++	struct rk3588_dmc_wait_ctrl wait;
++	struct share_params *ddr_params;
++	void *share_base;
++	bool share_ioremap;
++	struct rk3588_dmc_opp opps[RK3588_DMC_MAX_OPP];
++	unsigned long *freq_table;
++	int n_opps;
++	unsigned long rate;
++	unsigned long volt;
++	unsigned long mem_volt;
++	int complt_irq;
++};
++
++static struct arm_smccc_res rk3588_smc_dram(u32 arg0, u32 arg1, u32 subcmd)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(SIP_DRAM_CONFIG, arg0, arg1, subcmd, 0, 0, 0, 0, &res);
++	return res;
++}
++
++static void *rk3588_map_share(phys_addr_t start, size_t size, void **base_out, bool *is_io)
++{
++	struct page **pages;
++	phys_addr_t page_start;
++	unsigned int page_count;
++	unsigned int i;
++	void *vaddr;
++	pgprot_t prot;
++
++	if (!pfn_valid(__phys_to_pfn(start))) {
++		vaddr = ioremap(start, size);
++		*base_out = vaddr;
++		*is_io = true;
++		return vaddr;
++	}
++
++	page_start = start - offset_in_page(start);
++	page_count = DIV_ROUND_UP(size + offset_in_page(start), PAGE_SIZE);
++	prot = pgprot_noncached(PAGE_KERNEL);
++
++	pages = kmalloc_array(page_count, sizeof(*pages), GFP_KERNEL);
++	if (!pages)
++		return NULL;
++
++	for (i = 0; i < page_count; i++)
++		pages[i] = phys_to_page(page_start + i * PAGE_SIZE);
++
++	vaddr = vmap(pages, page_count, VM_MAP, prot);
++	kfree(pages);
++	if (!vaddr)
++		return NULL;
++
++	*base_out = vaddr;
++	*is_io = false;
++	return (void *)((u8 *)vaddr + offset_in_page(start));
++}
++
++static void rk3588_dmc_share_unmap(void *data)
++{
++	struct rk3588_dmc *dmcfreq = data;
++
++	if (!dmcfreq->share_base)
++		return;
++	if (dmcfreq->share_ioremap)
++		iounmap(dmcfreq->share_base);
++	else
++		vunmap(dmcfreq->share_base);
++}
++
++static void rk3588_dmc_edev_disable(void *data)
++{
++	struct rk3588_dmc *dmcfreq = data;
++
++	devfreq_event_disable_edev(dmcfreq->edev);
++}
++
++static void rk3588_dmc_pm_qos_release(void *data)
++{
++	struct rk3588_dmc *dmcfreq = data;
++
++	cpu_latency_qos_remove_request(&dmcfreq->pm_qos);
++}
++
++static void rk3588_dmc_opp_cleanup(void *data)
++{
++	struct rk3588_dmc *dmcfreq = data;
++
++	dev_pm_opp_remove_all_dynamic(dmcfreq->dev);
++}
++
++static void rk3588_dmc_irq_reenable(void *data)
++{
++	struct rk3588_dmc *dmcfreq = data;
++
++	if (dmcfreq->complt_irq > 0)
++		enable_irq(dmcfreq->complt_irq);
++}
++
++static irqreturn_t rk3588_dmc_dcf_irq(int irq, void *dev_id)
++{
++	struct rk3588_dmc *dmcfreq = dev_id;
++	struct arm_smccc_res res;
++
++	res = rk3588_smc_dram(SHARE_PAGE_TYPE_DDR, 0,
++			     ROCKCHIP_SIP_CONFIG_DRAM_POST_SET_RATE);
++	if (res.a0)
++		pr_err_ratelimited("rockchip-dmc: dram post set rate error:%ld\n",
++				   (long)res.a0);
++
++	dmcfreq->wait.wait_flag = 0;
++	wake_up(&dmcfreq->wait.wait_wq);
++	return IRQ_HANDLED;
++}
++
++static int rk3588_dmc_wait_complete(struct rk3588_dmc *dmcfreq)
++{
++	struct arm_smccc_res res;
++	long ret;
++
++	if (!dmcfreq->wait.wait_en)
++		return 0;
++
++	dmcfreq->wait.wait_flag = -1;
++	enable_irq(dmcfreq->complt_irq);
++	cpu_latency_qos_update_request(&dmcfreq->pm_qos, 0);
++
++	res = rk3588_smc_dram(0, 0, ROCKCHIP_SIP_CONFIG_MCU_START);
++	if (res.a0) {
++		dev_err(dmcfreq->dev, "MCU start SMC error:%ld\n", (long)res.a0);
++		ret = -EIO;
++		goto out;
++	}
++
++	wait_event_timeout(dmcfreq->wait.wait_wq,
++			   dmcfreq->wait.wait_flag == 0,
++			   msecs_to_jiffies(dmcfreq->wait.wait_time_out_ms));
++
++	if (dmcfreq->wait.wait_flag != 0) {
++		dev_err_ratelimited(dmcfreq->dev, "wait DCF complete timeout\n");
++		res = rk3588_smc_dram(SHARE_PAGE_TYPE_DDR, 0,
++				     ROCKCHIP_SIP_CONFIG_DRAM_POST_SET_RATE);
++		if (res.a0)
++			dev_err_ratelimited(dmcfreq->dev,
++					    "timeout post set rate error:%ld\n",
++					    (long)res.a0);
++	}
++	ret = 0;
++
++out:
++	cpu_latency_qos_update_request(&dmcfreq->pm_qos, PM_QOS_DEFAULT_VALUE);
++	disable_irq(dmcfreq->complt_irq);
++	return ret;
++}
++
++static int rk3588_dmc_set_rate_smc(struct rk3588_dmc *dmcfreq, unsigned long target_rate)
++{
++	struct arm_smccc_res res;
++
++	dmcfreq->ddr_params->hz = target_rate;
++	dmcfreq->ddr_params->lcdc_type = 0;
++	dmcfreq->ddr_params->vop_scan_line_time_ns = 0;
++	dmcfreq->ddr_params->wait_flag1 = 1;
++	dmcfreq->ddr_params->wait_flag0 = 1;
++
++	res = rk3588_smc_dram(SHARE_PAGE_TYPE_DDR, 0,
++			     ROCKCHIP_SIP_CONFIG_DRAM_SET_RATE);
++	if ((int)res.a1 == SIP_RET_SET_RATE_TIMEOUT)
++		rk3588_dmc_wait_complete(dmcfreq);
++
++	if (res.a0) {
++		dev_err(dmcfreq->dev, "DRAM_SET_RATE(%lu) failed: a0=%ld a1=%ld\n",
++			target_rate, (long)res.a0, (long)res.a1);
++		return -EIO;
++	}
++
++	dmcfreq->rate = target_rate;
++	return 0;
++}
++
++static int rk3588_dmc_set_volt(struct rk3588_dmc *dmcfreq, struct regulator *reg,
++			      const struct dev_pm_opp_supply *supply,
++			      unsigned long *cur_volt, const char *name)
++{
++	int ret;
++
++	if (*cur_volt == supply->u_volt)
++		return 0;
++
++	ret = regulator_set_voltage_triplet(reg, supply->u_volt_min,
++					    supply->u_volt, supply->u_volt_max);
++	if (ret) {
++		dev_err(dmcfreq->dev, "set %s volt %lu failed: %d\n",
++			name, supply->u_volt, ret);
++		return ret;
++	}
++	*cur_volt = supply->u_volt;
++	return 0;
++}
++
++static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
++{
++	struct rk3588_dmc *dmcfreq = dev_get_drvdata(dev);
++	struct dev_pm_opp *opp;
++	struct dev_pm_opp_supply supplies[2];
++	unsigned long target_rate, old_freq, old_volt, old_mem_volt;
++	bool up;
++	int i, ret = 0;
++
++	opp = devfreq_recommended_opp(dev, freq, flags);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++
++	target_rate = dev_pm_opp_get_freq(opp);
++	dev_pm_opp_put(opp);
++
++	for (i = 0; i < dmcfreq->n_opps; i++)
++		if (dmcfreq->opps[i].freq == target_rate)
++			break;
++	if (i == dmcfreq->n_opps)
++		return -EINVAL;
++
++	memcpy(supplies, dmcfreq->opps[i].supplies, sizeof(supplies));
++
++	mutex_lock(&dmcfreq->lock);
++
++	if (dmcfreq->rate == target_rate && dmcfreq->volt == supplies[0].u_volt &&
++	    dmcfreq->mem_volt == supplies[1].u_volt)
++		goto out;
++
++	old_freq = dmcfreq->rate;
++	old_volt = dmcfreq->volt;
++	old_mem_volt = dmcfreq->mem_volt;
++	up = target_rate >= old_freq;
++
++	cpus_read_lock();
++	if (up) {
++		ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->mem_reg, &supplies[1],
++					  &dmcfreq->mem_volt, "mem");
++		if (ret)
++			goto out_unlock;
++		ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->center_reg, &supplies[0],
++					  &dmcfreq->volt, "center");
++		if (ret)
++			goto restore_voltage;
++		if (target_rate != old_freq) {
++			ret = rk3588_dmc_set_rate_smc(dmcfreq, target_rate);
++			if (ret)
++				goto restore_voltage;
++		}
++	} else {
++		ret = rk3588_dmc_set_rate_smc(dmcfreq, target_rate);
++		if (ret)
++			goto out_unlock;
++		ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->center_reg, &supplies[0],
++					  &dmcfreq->volt, "center");
++		if (ret)
++			goto restore_all;
++		ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->mem_reg, &supplies[1],
++					  &dmcfreq->mem_volt, "mem");
++		if (ret)
++			goto restore_all;
++	}
++
++	*freq = dmcfreq->rate;
++	cpus_read_unlock();
++	mutex_unlock(&dmcfreq->lock);
++	return 0;
++
++restore_all:
++	rk3588_dmc_set_rate_smc(dmcfreq, old_freq);
++restore_voltage:
++	rk3588_dmc_set_volt(dmcfreq, dmcfreq->center_reg,
++			   &(struct dev_pm_opp_supply){ .u_volt = old_volt,
++			   .u_volt_min = old_volt, .u_volt_max = old_volt },
++			   &dmcfreq->volt, "center");
++	rk3588_dmc_set_volt(dmcfreq, dmcfreq->mem_reg,
++			   &(struct dev_pm_opp_supply){ .u_volt = old_mem_volt,
++			   .u_volt_min = old_mem_volt, .u_volt_max = old_mem_volt },
++			   &dmcfreq->mem_volt, "mem");
++out_unlock:
++	cpus_read_unlock();
++out:
++	*freq = dmcfreq->rate;
++	mutex_unlock(&dmcfreq->lock);
++	return ret;
++}
++
++static int rk3588_dmc_get_dev_status(struct device *dev, struct devfreq_dev_status *stat)
++{
++	struct rk3588_dmc *dmcfreq = dev_get_drvdata(dev);
++	struct devfreq_event_data edata;
++	int ret;
++
++	mutex_lock(&dmcfreq->lock);
++	ret = devfreq_event_get_event(dmcfreq->edev, &edata);
++	if (!ret) {
++		stat->current_frequency = dmcfreq->rate;
++		stat->busy_time = edata.load_count;
++		stat->total_time = edata.total_count;
++	}
++	mutex_unlock(&dmcfreq->lock);
++	return ret;
++}
++
++static int rk3588_dmc_get_cur_freq(struct device *dev, unsigned long *freq)
++{
++	struct rk3588_dmc *dmcfreq = dev_get_drvdata(dev);
++
++	*freq = dmcfreq->rate;
++	return 0;
++}
++
++static int rk3588_dmc_parse_dt_opps(struct device *dev, struct rk3588_dmc *dmcfreq)
++{
++	struct device_node *np = dev->of_node, *oppt, *child;
++	struct rk3588_dmc_opp tmp[RK3588_DMC_MAX_OPP];
++	u32 volt[6];
++	u64 hz;
++	int n, cnt = 0, i, j;
++
++	oppt = of_parse_phandle(np, "operating-points-v2", 0);
++	if (!oppt)
++		return -ENODEV;
++
++	for_each_child_of_node(oppt, child) {
++		if (cnt >= RK3588_DMC_MAX_OPP)
++			break;
++		if (!of_device_is_available(child))
++			continue;
++		if (of_property_read_u64(child, "opp-hz", &hz))
++			continue;
++		n = of_property_count_u32_elems(child, "opp-microvolt");
++		memset(volt, 0, sizeof(volt));
++		if (n != 6 && n != 2)
++			continue;
++		if (of_property_read_u32_array(child, "opp-microvolt", volt, n)) {
++			of_node_put(child);
++			break;
++		}
++
++		tmp[cnt].freq = (unsigned long)hz;
++		if (n == 6) {
++			tmp[cnt].supplies[0].u_volt = volt[0];
++			tmp[cnt].supplies[0].u_volt_min = volt[1];
++			tmp[cnt].supplies[0].u_volt_max = volt[2];
++			tmp[cnt].supplies[1].u_volt = volt[3];
++			tmp[cnt].supplies[1].u_volt_min = volt[4];
++			tmp[cnt].supplies[1].u_volt_max = volt[5];
++		} else {
++			tmp[cnt].supplies[0].u_volt = volt[0];
++			tmp[cnt].supplies[0].u_volt_min = volt[0];
++			tmp[cnt].supplies[0].u_volt_max = volt[1];
++			tmp[cnt].supplies[1] = tmp[cnt].supplies[0];
++		}
++		cnt++;
++	}
++	of_node_put(oppt);
++
++	if (cnt == 0)
++		return -ENODATA;
++
++	for (i = 1; i < cnt; i++) {
++		struct rk3588_dmc_opp key = tmp[i];
++
++		for (j = i - 1; j >= 0 && tmp[j].freq > key.freq; j--)
++			tmp[j + 1] = tmp[j];
++		tmp[j + 1] = key;
++	}
++
++	memcpy(dmcfreq->opps, tmp, sizeof(tmp[0]) * cnt);
++	dmcfreq->n_opps = cnt;
++	return 0;
++}
++
++static void rk3588_dmc_apply_freq_info(struct rk3588_dmc *dmcfreq)
++{
++	struct arm_smccc_res res;
++	struct rk3588_dmc_opp eff[RK3588_DMC_MAX_OPP];
++	unsigned long fw_hz[MAX_FREQ_COUNT];
++	u32 cnt, i, j, k = 0;
++	int n = dmcfreq->n_opps;
++
++	res = rk3588_smc_dram(SHARE_PAGE_TYPE_DDR, 0,
++			     ROCKCHIP_SIP_CONFIG_DRAM_GET_FREQ_INFO);
++	if (res.a0) {
++		dev_warn(dmcfreq->dev, "GET_FREQ_INFO failed (%ld), using DT OPP rates\n",
++			 (long)res.a0);
++		return;
++	}
++
++	cnt = dmcfreq->ddr_params->freq_count;
++	if (!cnt || cnt > MAX_FREQ_COUNT) {
++		dev_warn(dmcfreq->dev, "invalid firmware freq_count %u, using DT OPP rates\n",
++			 cnt);
++		return;
++	}
++
++	for (i = 0; i < cnt; i++)
++		fw_hz[i] = (unsigned long)dmcfreq->ddr_params->freq_info_mhz[i] * 1000000UL;
++
++	for (i = 1; i < cnt; i++) {
++		unsigned long key = fw_hz[i];
++
++		for (j = i; j > 0 && fw_hz[j - 1] > key; j--)
++			fw_hz[j] = fw_hz[j - 1];
++		fw_hz[j] = key;
++	}
++
++	for (i = 0; i < cnt && k < RK3588_DMC_MAX_OPP; i++) {
++		for (j = 0; j < n; j++)
++			if (dmcfreq->opps[j].freq >= fw_hz[i])
++				break;
++		if (j == n)
++			break;
++		eff[k] = dmcfreq->opps[j];
++		eff[k].freq = fw_hz[i];
++		k++;
++	}
++
++	if (k) {
++		memcpy(dmcfreq->opps, eff, sizeof(eff[0]) * k);
++		dmcfreq->n_opps = k;
++	}
++}
++
++static __maybe_unused int rk3588_dmc_suspend(struct device *dev)
++{
++	struct rk3588_dmc *dmcfreq = dev_get_drvdata(dev);
++	int ret;
++
++	ret = devfreq_event_disable_edev(dmcfreq->edev);
++	if (ret)
++		return ret;
++	return devfreq_suspend_device(dmcfreq->devfreq);
++}
++
++static __maybe_unused int rk3588_dmc_resume(struct device *dev)
++{
++	struct rk3588_dmc *dmcfreq = dev_get_drvdata(dev);
++	int ret;
++
++	ret = devfreq_event_enable_edev(dmcfreq->edev);
++	if (ret)
++		return ret;
++	return devfreq_resume_device(dmcfreq->devfreq);
++}
++
++static SIMPLE_DEV_PM_OPS(rk3588_dmc_pm, rk3588_dmc_suspend, rk3588_dmc_resume);
++
++static int rk3588_dmc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct rk3588_dmc *dmcfreq;
++	struct arm_smccc_res res;
++	const char *gov = DEVFREQ_GOV_PERFORMANCE;
++	u32 val;
++	int ret, i;
++
++	dmcfreq = devm_kzalloc(dev, sizeof(*dmcfreq), GFP_KERNEL);
++	if (!dmcfreq)
++		return -ENOMEM;
++
++	dmcfreq->dev = dev;
++	mutex_init(&dmcfreq->lock);
++	init_waitqueue_head(&dmcfreq->wait.wait_wq);
++	platform_set_drvdata(pdev, dmcfreq);
++
++	dmcfreq->center_reg = devm_regulator_get(dev, "center");
++	if (IS_ERR(dmcfreq->center_reg))
++		return dev_err_probe(dev, PTR_ERR(dmcfreq->center_reg),
++				     "cannot get center-supply\n");
++
++	dmcfreq->mem_reg = devm_regulator_get(dev, "mem");
++	if (IS_ERR(dmcfreq->mem_reg))
++		return dev_err_probe(dev, PTR_ERR(dmcfreq->mem_reg),
++				     "cannot get mem-supply\n");
++
++	dmcfreq->dmc_clk = devm_clk_get_optional(dev, "dmc_clk");
++	if (IS_ERR(dmcfreq->dmc_clk))
++		return dev_err_probe(dev, PTR_ERR(dmcfreq->dmc_clk),
++				     "cannot get dmc_clk\n");
++
++	if (!of_find_property(np, "devfreq-events", NULL))
++		return dev_err_probe(dev, -ENODEV, "missing devfreq-events property\n");
++
++	dmcfreq->edev = devfreq_event_get_edev_by_phandle(dev, "devfreq-events", 0);
++	if (IS_ERR(dmcfreq->edev))
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "devfreq-event device not ready yet, deferring probe\n");
++
++	ret = devfreq_event_enable_edev(dmcfreq->edev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, rk3588_dmc_edev_disable, dmcfreq);
++	if (ret)
++		return ret;
++
++	cpu_latency_qos_add_request(&dmcfreq->pm_qos, PM_QOS_DEFAULT_VALUE);
++	ret = devm_add_action_or_reset(dev, rk3588_dmc_pm_qos_release, dmcfreq);
++	if (ret)
++		return ret;
++
++	ret = rk3588_dmc_parse_dt_opps(dev, dmcfreq);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to parse dmc OPP table\n");
++
++	res = rk3588_smc_dram(0, 0, ROCKCHIP_SIP_CONFIG_DRAM_GET_VERSION);
++	if (res.a0)
++		return dev_err_probe(dev, -ENXIO,
++				     "ATF DDR SIP service unsupported (a0=%ld), skip DMC devfreq\n",
++				     (long)res.a0);
++	dev_info(dev, "Rockchip BL31 DDR SMC version 0x%lx\n", res.a1);
++
++	arm_smccc_smc(SIP_SHARE_MEM, 2, SHARE_PAGE_TYPE_DDR, 0, 0, 0, 0, 0, &res);
++	if (res.a0)
++		return dev_err_probe(dev, -ENOMEM,
++				     "SIP_SHARE_MEM request failed: %ld\n", (long)res.a0);
++
++	dmcfreq->ddr_params = rk3588_map_share(res.a1, 8192,
++					      &dmcfreq->share_base,
++					      &dmcfreq->share_ioremap);
++	if (!dmcfreq->ddr_params)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, rk3588_dmc_share_unmap, dmcfreq);
++	if (ret)
++		return ret;
++
++	memset_io((void __iomem *)dmcfreq->ddr_params, 0, 8192);
++
++	dmcfreq->complt_irq = platform_get_irq_byname(pdev, "complete");
++	if (dmcfreq->complt_irq >= 0) {
++		ret = devm_request_irq(dev, dmcfreq->complt_irq, rk3588_dmc_dcf_irq,
++				       0, dev_name(dev), dmcfreq);
++		if (ret)
++			return dev_err_probe(dev, ret, "request DCF irq failed\n");
++		ret = devm_add_action_or_reset(dev, rk3588_dmc_irq_reenable, dmcfreq);
++		if (ret)
++			return ret;
++		disable_irq(dmcfreq->complt_irq);
++		dmcfreq->wait.wait_en = true;
++		dmcfreq->wait.wait_time_out_ms = 85;
++	} else {
++		dev_warn(dev, "no complete IRQ found, timeout-only fallback\n");
++	}
++
++	res = rk3588_smc_dram(SHARE_PAGE_TYPE_DDR, 0, ROCKCHIP_SIP_CONFIG_DRAM_INIT);
++	if (res.a0)
++		return dev_err_probe(dev, -EIO, "DRAM_INIT SMC failed: %ld\n", (long)res.a0);
++
++	rk3588_dmc_apply_freq_info(dmcfreq);
++
++	of_property_read_u32(np, "wait-mode", &val);
++	dmcfreq->ddr_params->wait_mode = val;
++
++	dmcfreq->freq_table = devm_kcalloc(dev, dmcfreq->n_opps,
++					   sizeof(*dmcfreq->freq_table), GFP_KERNEL);
++	if (!dmcfreq->freq_table)
++		return -ENOMEM;
++
++	for (i = 0; i < dmcfreq->n_opps; i++) {
++		ret = dev_pm_opp_add(dev, dmcfreq->opps[i].freq,
++				     dmcfreq->opps[i].supplies[0].u_volt);
++		if (ret) {
++			dev_pm_opp_remove_all_dynamic(dev);
++			return dev_err_probe(dev, ret, "dev_pm_opp_add failed\n");
++		}
++		dmcfreq->freq_table[i] = dmcfreq->opps[i].freq;
++	}
++	ret = devm_add_action_or_reset(dev, rk3588_dmc_opp_cleanup, dmcfreq);
++	if (ret)
++		return ret;
++
++	dmcfreq->volt = dmcfreq->opps[0].supplies[0].u_volt;
++	dmcfreq->mem_volt = dmcfreq->opps[0].supplies[1].u_volt;
++	i = dmcfreq->n_opps - 1;
++	ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->mem_reg, &dmcfreq->opps[i].supplies[1],
++				  &dmcfreq->mem_volt, "mem");
++	if (ret)
++		return ret;
++	ret = rk3588_dmc_set_volt(dmcfreq, dmcfreq->center_reg, &dmcfreq->opps[i].supplies[0],
++				  &dmcfreq->volt, "center");
++	if (ret)
++		return ret;
++	dmcfreq->rate = dmcfreq->opps[i].freq;
++
++	dmcfreq->ondemand_data.upthreshold = 40;
++	dmcfreq->ondemand_data.downdifferential = 20;
++	if (!of_property_read_u32(np, "upthreshold", &val))
++		dmcfreq->ondemand_data.upthreshold = val;
++	if (!of_property_read_u32(np, "downdifferential", &val))
++		dmcfreq->ondemand_data.downdifferential = val;
++
++	of_property_read_string(np, "governor", &gov);
++
++	dmcfreq->profile = (struct devfreq_dev_profile) {
++		.polling_ms = 50,
++		.target = rk3588_dmc_target,
++		.get_dev_status = rk3588_dmc_get_dev_status,
++		.get_cur_freq = rk3588_dmc_get_cur_freq,
++		.initial_freq = dmcfreq->rate,
++		.freq_table = dmcfreq->freq_table,
++		.max_state = dmcfreq->n_opps,
++	};
++
++	dmcfreq->devfreq = devm_devfreq_add_device(dev, &dmcfreq->profile, gov,
++						  &dmcfreq->ondemand_data);
++	if (IS_ERR(dmcfreq->devfreq))
++		return dev_err_probe(dev, PTR_ERR(dmcfreq->devfreq),
++				     "failed to add devfreq device\n");
++
++	devm_devfreq_register_opp_notifier(dev, dmcfreq->devfreq);
++
++	for (i = 0; i < dmcfreq->n_opps; i++)
++		dev_info(dev, "DMC OPP %d: %lu Hz (center %lu uV, mem %lu uV)\n", i,
++			 dmcfreq->opps[i].freq,
++			 dmcfreq->opps[i].supplies[0].u_volt,
++			 dmcfreq->opps[i].supplies[1].u_volt);
++
++	dev_info(dev, "RK3588 DMC devfreq ready: governor=%s cur_freq=%lu Hz\n",
++		 gov, dmcfreq->rate);
++	return 0;
++}
++
++static const struct of_device_id rk3588_dmc_of_match[] = {
++	{ .compatible = "rockchip,rk3588-dmc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rk3588_dmc_of_match);
++
++static struct platform_driver rk3588_dmc_driver = {
++	.probe = rk3588_dmc_probe,
++	.driver = {
++		.name = "rk3588-dmc-freq",
++		.pm = &rk3588_dmc_pm,
++		.of_match_table = rk3588_dmc_of_match,
++	},
++};
++module_platform_driver(rk3588_dmc_driver);
++
++MODULE_AUTHOR("Orange Pi community backport");
++MODULE_DESCRIPTION("Rockchip RK3588 DMC devfreq driver (BL31 SIP SMC)");
++MODULE_LICENSE("GPL v2");

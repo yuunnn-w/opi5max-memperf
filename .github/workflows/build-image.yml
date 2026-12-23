@@ -1,0 +1,137 @@
+name: build-image
+
+'on':
+  workflow_dispatch:
+    inputs:
+      ob_ref:
+        description: 'orangepi-build branch or commit SHA (ignored when pin_upstream=true)'
+        type: string
+        default: 'next'
+      release:
+        description: 'Ubuntu release for rootfs'
+        type: choice
+        options:
+          - resolute
+          - trixie
+        default: resolute
+      image_variant:
+        description: 'Image variant (server/minimal build much faster than desktop)'
+        type: choice
+        options:
+          - server
+          - minimal
+          - desktop
+        default: server
+      ddr:
+        description: 'LPDDR5 profile (2750 = official highest tier via ddrbin_tool.py; stock = keep upstream params)'
+        type: choice
+        options:
+          - '2750'
+          - 'stock'
+        default: '2750'
+      pin_upstream:
+        description: 'Pin orangepi-build and kernel source to commits in manifest.json'
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Also publish compressed image to rolling Release tag memperf-latest'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '37 3 * * *'   # Daily at 03:37 UTC: build latest upstream orangepi-build + linux-orangepi
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space (required for full orangepi-build)
+        run: |
+          # GitHub hosted runners start with ~19-20 GiB free; full RK3588 image builds need 40-60 GiB.
+          # These preinstalled SDKs are not used by native orangepi-build (only affects this ephemeral runner VM).
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/dotnet \
+                      /opt/microsoft /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+                      /opt/az /usr/local/share/powershell || true
+          sudo docker system prune -af --volumes || true
+          df -h /
+          free -h
+
+      - name: Install bootstrap packages
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl python3 python3-yaml ca-certificates build-essential patch patchutils xz-utils
+
+      - name: Build patched image from upstream orangepi-build
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.pin_upstream || false }}" == "true" ]]; then
+            PIN_ARG="yes"
+          else
+            PIN_ARG="no"
+          fi
+          # build_upstream.sh runs ./build.sh natively as root (loop mount, chroot, debootstrap).
+          # Remaining host dependencies are installed by orangepi-build's own hostdeps step.
+          sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+            bash scripts/build_upstream.sh \
+              --repo-root "${GITHUB_WORKSPACE}" \
+              --work-dir /var/tmp/opi5max-memperf-work \
+              --dist-dir "${GITHUB_WORKSPACE}/dist" \
+              --ob-ref "${{ inputs.ob_ref || 'next' }}" \
+              --release "${{ inputs.release || 'resolute' }}" \
+              --image-variant "${{ inputs.image_variant || 'server' }}" \
+              --ddr "${{ inputs.ddr || '2750' }}" \
+              --pin-upstream "${PIN_ARG}"
+
+      - name: Prepare compressed Release assets (split into <2 GiB parts if needed)
+        run: python3 scripts/prepare_release_assets.py --dist-dir dist --out-dir release_assets
+
+      - name: Upload raw image as GitHub Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangepi-5-max-memperf-${{ inputs.image_variant || 'server' }}-ddr${{ inputs.ddr || '2750' }}-run${{ github.run_number }}
+          path: |
+            dist/*_memperf.img
+            dist/*_memperf.img.sha256
+            dist/provenance.json
+            dist/verify_report.json
+            dist/ddr_patch_report.json
+            dist/protocol_check.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+
+      - name: Publish to rolling GitHub Release (memperf-latest)
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="memperf-latest"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "opi5max-memperf latest patched image" --notes-file release_assets/RELEASE_NOTES.md
+          else
+            gh release edit "$TAG" --title "opi5max-memperf latest patched image ($(date -u +%Y-%m-%d))" --notes-file release_assets/RELEASE_NOTES.md
+          fi
+
+          # Remove stale assets from previous builds (e.g. old .part-02 when new image fits in one file)
+          mapfile -t OLD_ASSETS < <(gh release view "$TAG" --json assets -q '.assets[].name')
+          for old in "${OLD_ASSETS[@]}"; do
+            [[ -z "$old" ]] && continue
+            if [[ ! -f "release_assets/$old" ]]; then
+              echo "Deleting stale release asset: $old"
+              gh release delete-asset "$TAG" "$old" --yes
+            fi
+          done
+
+          gh release upload "$TAG" release_assets/* --clobber

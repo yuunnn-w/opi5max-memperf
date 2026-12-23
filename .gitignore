@@ -1,0 +1,27 @@
+# Upstream resource cache (fetched by scripts/fetch_upstreams.py, never committed)
+.cache/
+
+# Local build directories and CI outputs
+build/
+dist/
+release_assets/
+out/
+ob-src/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+
+# Output images and generated reports
+*.img
+*.img.sha
+*.img.sha256
+*.img.report.json
+*.itb
+
+# Private network / WiFi credentials must NEVER be committed
+*.nmconnection
+*.psk
+private-overlay/
+private_wifi_overlay/
+examples/rootfs-overlay/etc/netplan/*.yaml

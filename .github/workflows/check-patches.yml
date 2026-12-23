@@ -1,0 +1,129 @@
+name: check-patches
+
+'on':
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pin_upstream:
+        description: 'Use commits pinned in manifest.json instead of latest branch HEAD'
+        type: boolean
+        default: false
+      ob_ref:
+        description: 'orangepi-build branch or commit SHA to test against'
+        type: string
+        default: 'next'
+  schedule:
+    - cron: '23 4 * * 1'   # Weekly: Monday 04:23 UTC — early warning when upstream moves
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patch-and-compile-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/dotnet || true
+          df -h /
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git python3 curl ca-certificates patch patchutils device-tree-compiler \
+            gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev kmod xz-utils
+
+      - name: Resolve upstream commits to test
+        id: refs
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.pin_upstream || false }}" == "true" ]]; then
+            KREF=$(python3 -c "import json; print(json.load(open('manifest.json'))['upstream_repos']['orangepi_kernel']['pinned_ref'])")
+            OBREF=$(python3 -c "import json; print(json.load(open('manifest.json'))['upstream_repos']['orangepi_build']['pinned_ref'])")
+          else
+            KREF=$(git ls-remote https://github.com/orangepi-xunlong/linux-orangepi.git refs/heads/orange-pi-7.3 | awk '{print $1}')
+            OBREF="${{ inputs.ob_ref || 'next' }}"
+          fi
+          echo "kernel_ref=${KREF}" >> "$GITHUB_OUTPUT"
+          echo "ob_ref=${OBREF}" >> "$GITHUB_OUTPUT"
+          echo "Testing kernel commit: ${KREF}, orangepi-build ref: ${OBREF}"
+
+      - name: Fetch Rockchip rkbin, Rockchip develop-6.1 source and Orange Pi kernel tarball
+        run: |
+          python3 scripts/fetch_upstreams.py --with-kernel-tarball --kernel-ref "${{ steps.refs.outputs.kernel_ref }}"
+          python3 scripts/verify_resources.py --require-tarball
+
+      - name: Cross-check SMC protocol against Rockchip official kernel source
+        run: python3 scripts/check_protocol_against_rockchip.py
+
+      - name: Fetch upstream orangepi-build and apply userpatches overlay
+        run: |
+          set -euo pipefail
+          mkdir -p ob-src
+          git -C ob-src init -q
+          git -C ob-src remote add origin https://github.com/orangepi-xunlong/orangepi-build.git
+          git -C ob-src fetch --depth 1 origin "${{ steps.refs.outputs.ob_ref }}"
+          git -C ob-src checkout -q -B memperf-test FETCH_HEAD
+          python3 scripts/apply_overlay.py \
+            --orangepi-build-dir ob-src \
+            --repo-root . \
+            --release resolute \
+            --image-variant server
+          test -z "$(git -C ob-src diff --name-only)"
+          echo "orangepi-build HEAD after overlay: $(git -C ob-src rev-parse HEAD)"
+
+      - name: Apply kernel patches with upstream pipeline and compile driver + DTB
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          KDIR=/tmp/opi5-kernel-smoke
+          rm -rf "$KDIR"
+          mkdir -p "$KDIR"
+          tar -xzf .cache/upstream/archives/linux-orangepi-orange-pi-7.3.tar.gz -C "$KDIR" --strip-components=1
+
+          PDIR="$GITHUB_WORKSPACE/ob-src/userpatches/kernel/rockchip-rk3588-next"
+          cd "$KDIR"
+          # Exact commands used by orangepi-build advanced_patch / process_patch_file
+          for p in $(ls "$PDIR"/*.patch | LC_ALL=C sort); do
+            echo "Applying $(basename "$p")"
+            # Upstream process_patch_file ignores lsdiff/grep status, then checks patch's exit code.
+            lsdiff -s --strip=1 "$p" | grep '^+' | awk '{print $2}' | xargs -I % sh -c 'rm -f %' || true
+            if ! patch --batch -p1 -N < "$p"; then
+              echo "ERROR: Patch failed (equivalent to EXIT_PATCHING_ERROR=yes): $(basename "$p")" >&2
+              exit 1
+            fi
+          done
+
+          # Exact config path used by orangepi-build compilation.sh when userpatches/<LINUXCONFIG>.config exists
+          cp "$PDIR/../../linux-rockchip-rk3588-next.config" .config
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          for k in CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ CONFIG_DEVFREQ_GOV_PERFORMANCE CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND CONFIG_INTERCONNECT; do
+            grep -q "^${k}=y" .config || { echo "ERROR: $k not =y after olddefconfig"; exit 1; }
+          done
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" drivers/devfreq/rockchip_dmc.o
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" rockchip/rk3588-orangepi-5-max.dtb
+
+          dtc -I dtb -O dts arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-max.dtb -o /tmp/opi5-5max-built.dts
+          grep -q 'rockchip,rk3588-dmc' /tmp/opi5-5max-built.dts
+
+          {
+            echo "### check-patches smoke result: PASS"
+            echo "- Tested Orange Pi kernel commit: \`${{ steps.refs.outputs.kernel_ref }}\`"
+            echo "- Kernel version in Makefile: $(head -n 4 Makefile | tr '\n' ' ')"
+            echo "- Patches applied cleanly with upstream lsdiff + patch -p1 -N pipeline"
+            echo "- DMC driver compiled cleanly: drivers/devfreq/rockchip_dmc.o"
+            echo "- Board DTB compiled and contains rockchip,rk3588-dmc"
+          } >> "$GITHUB_STEP_SUMMARY"

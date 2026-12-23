@@ -1,0 +1,19 @@
+# Example netplan Wi-Fi profile for Orange Pi 5 Max (reference only).
+# Our upstream build_overlay does NOT auto-inject Wi-Fi credentials (to avoid committing secrets to git).
+# After flashing and booting the board, either use NetworkManager on the board:
+#   sudo nmcli device wifi connect '<SSID>' password '<PASSWORD>' ifname wlan0
+# Or copy this template to the board as /etc/netplan/90-wifi.yaml, fill in real values, then run:
+#   sudo netplan try && sudo chmod 600 /etc/netplan/90-wifi.yaml
+# Never commit your real Wi-Fi SSID or password into git.
+
+network:
+  version: 2
+  wifis:
+    wlan0:
+      dhcp4: true
+      access-points:
+        "YOUR_WIFI_SSID":
+          auth:
+            key-management: "psk"
+            password: "YOUR_WIFI_PASSWORD"
+      optional: false
