@@ -175,7 +175,7 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 | `userpatches/<LINUXCONFIG>.config` | 上游 `external/config/kernel/<LINUXCONFIG>.config` 合并 `config/kernel.fragment` 后的完整配置 |
 | `userpatches/kernel/<KERNELPATCHDIR>/*.patch` | 复制 `patches/kernel/*.patch`（清理上次本工具记录但已删除的旧补丁） |
 | `userpatches/lib.config` | 由 `overlay/lib.config.template` 渲染：设置 `BL31_PATH`、替换 `UBOOT_TARGET_MAP` 的 `BL31=` 项，固定模式下设置 `KERNELBRANCH="commit:<sha>"` |
-| `userpatches/config-default.conf` | 非交互默认参数（`BOARD`、`BRANCH`、`BUILD_DESKTOP`、`BUILD_MINIMAL`、`EXIT_PATCHING_ERROR=yes` 等） |
+| `userpatches/config-default.conf` | 非交互默认参数（`BOARD`、`BRANCH`、`BUILD_DESKTOP`、`BUILD_MINIMAL`、`EXIT_PATCHING_ERROR=yes`、`DEST_LANG="en_US.UTF-8"` 等） |
 | `userpatches/config-example.conf` | 与 `config-default.conf` 内容相同，防止上游 `build.sh` 自动创建 `ln -fs config-example.conf userpatches/config-default.conf` 符号链接覆盖我们的配置 |
 | `userpatches/.opi5max-memperf-applied.json` | 记录本次写入的文件列表与 SHA256，便于重复执行时清理过期补丁 |
 | `.ignore_changes`（检出根目录，未跟踪） | 存在时上游 `update_src()` 跳过自动 `git pull`/`git checkout`，保证构建 checkout 不被上游脚本重置 |
@@ -189,7 +189,7 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 2. `check_protocol_against_rockchip.py`：核对 SMC 常量与 80 字节 `share_params` ABI。
 3. 克隆/更新 `orangepi-build`（默认跟踪 `next` HEAD；`--pin-upstream yes` 时固定到 `manifest.json` 的 `pinned_ref`）。
 4. 运行 `apply_overlay.py` 写入 `userpatches`（固定模式额外传 `--kernel-commit` 固定内核源码）。
-5. 执行上游 `./build.sh`：`EXIT_PATCHING_ERROR=yes` 保证任何内核补丁打不上都会立即报错退出，不会产出漏补丁的镜像；`COMPRESS_OUTPUTIMAGE=no` 输出原始 `.img`。内核源码与工具链均由上游 `orangepi-build` 自己拉取管理。
+5. 执行上游 `./build.sh`：`EXIT_PATCHING_ERROR=yes` 保证任何内核补丁打不上都会立即报错退出，不会产出漏补丁的镜像；`COMPRESS_OUTPUTIMAGE=no` 输出原始 `.img`；显式传入 `DEST_LANG=en_US.UTF-8`。上游 `debootstrap.sh` 的 `create_rootfs_cache` 对 resolute GNOME 使用 `target_locales=("$DEST_LANG", "zh_CN.UTF-8")` 调用 `locale-gen "${target_locales[@]}"`，而 `locale-gen` 只要第一个参数为空串就会转入无参数分支去生成 `/var/lib/locales/supported.d/` 与 `/etc/locale.gen` 的全部语言环境（约 480 个），在 QEMU arm64 模拟下单线程生成需数小时。因此模板和 CLI 都固定非空 `DEST_LANG`，只生成这 2 种语言环境。内核源码与工具链均由上游 `orangepi-build` 自己拉取管理。
 6. 找到本次构建生成的 `.img`，移动到 `dist/<原名>_memperf.img`（跨文件系统时自动回退稀疏拷贝）。当 `--ddr 2750` 时运行 `patch_ddr_image.py` 写入 `config/ddr-2750.params`；当 `--ddr stock` 时运行 `patch_ddr_image.py --stock` 仅记录原参数并生成 SHA256，不改 DDR 频率参数。
 7. 运行 `verify_built_image.py` 做只读成品校验并生成 `provenance.json`。
 

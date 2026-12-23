@@ -141,7 +141,9 @@ python3 /path/to/opi5max-memperf/scripts/verify_built_image.py /path/to/output/i
 - **发布流程**：先创建 draft Release（tag 格式 `memperf-<UTC时间>-r<run_number>`），上传全部附件后再转为正式发布并设为 `--latest`，避免下载到上传未完成的 Release。
 - **只保留最新 2 份 Release**：发布成功后运行 `scripts/prune_releases.py --keep 2 --keep-tag <本次tag>`，按创建时间仅保留最新 2 份已发布且 tag 以 `memperf-` 开头的 Release，删除更旧的 Release 及其附件以释放存储空间。删除时不加 `--cleanup-tag`（保留 git tag 与提交历史），不触碰 draft Release 或非 `memperf-` 前缀的 Release，且强制保留本次刚发布的 Release。
 - **Actions Artifacts 不占大空间**：只上传 `provenance.json`、各校验 JSON 报告与 `.img.sha256`（保留 7 天），不上传原始大镜像。
-- **Runner 资源约束**：workflow 前置步骤会清理 runner 预装的 Android SDK、dotnet、GHC、CodeQL 等非构建必需组件以腾出磁盘（完整桌面版构建约需 40–60 GB）；job 超时设为 360 分钟，GitHub 托管 4 核 runner 上桌面版完整构建通常耗时 1.5–3 小时。
+- **默认语言环境配置**：`config-default.conf` 显式设置 `DEST_LANG="en_US.UTF-8"`（上游 resolute GNOME 桌面会在此基础上自动生成 `en_US.UTF-8` 与 `zh_CN.UTF-8` 两种语言环境）。上游 `configuration.sh` 未给 `DEST_LANG` 设兜底默认值，若使用自定义 `config-default.conf` 时留空，会导致 `locale-gen` 在 QEMU 下生成全部系统语言环境、构建耗时激增。
+- **构建缓存**：workflow 使用 `actions/cache@v4`（`save-always: true`）缓存交叉编译 `ccache`（`/var/tmp/opi5max-memperf-ccache`，上限 3 GB）和上游原生 rootfs/Snap seed 缓存（`external/cache/rootfs`，命中相同包哈希时直接解包跳过桌面 chroot 安装；旧 `.tar.lz4` 只保留最新 2 个以控制缓存体积）。
+- **Runner 资源约束**：workflow 前置步骤会清理 runner 预装的 Android SDK、dotnet、GHC、CodeQL 等非构建必需组件以腾出磁盘；job 超时设为 360 分钟（GitHub 托管 runner 的 `timeout-minutes` 上限即为 360 分钟）。x86_64 runner 通过 QEMU 交叉构建 arm64 GNOME 桌面根文件系统，冷缓存完整构建通常需约 3–5 小时；命中 rootfs 或 ccache 缓存后耗时会明显缩短。
 
 ### 4.4 上游 `orangepi-build` 变动时自动触发（不使用 GitHub 定时器）
 

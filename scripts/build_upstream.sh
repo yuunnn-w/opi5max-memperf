@@ -95,6 +95,11 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 export TZ=Etc/UTC
+export CCACHE_DIR="${CCACHE_DIR:-/var/tmp/opi5max-memperf-ccache}"
+mkdir -p "${CCACHE_DIR}"
+if command -v ccache >/dev/null 2>&1; then
+  ccache -d "${CCACHE_DIR}" -M 3G >/dev/null 2>&1 || true
+fi
 if [[ -n "${PROXY}" ]]; then
   export http_proxy="${PROXY}" https_proxy="${PROXY}" HTTP_PROXY="${PROXY}" HTTPS_PROXY="${PROXY}"
 fi
@@ -180,6 +185,7 @@ START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     "BRANCH=next" \
     "BUILD_OPT=image" \
     "RELEASE=${RELEASE}" \
+    "DEST_LANG=en_US.UTF-8" \
     "BUILD_DESKTOP=${BUILD_DESKTOP}" \
     "BUILD_MINIMAL=${BUILD_MINIMAL}" \
     "KERNEL_CONFIGURE=no" \

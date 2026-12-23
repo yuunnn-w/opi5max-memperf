@@ -4,6 +4,9 @@
 BOARD="orangepi5max"
 BRANCH="next"
 BUILD_OPT="image"
+# Upstream debootstrap.sh has no fallback default for DEST_LANG; leaving it empty makes
+# locale-gen receive an empty first argument and generate all supported locales under QEMU.
+DEST_LANG="en_US.UTF-8"
 RELEASE="{{RELEASE}}"
 BUILD_DESKTOP="{{BUILD_DESKTOP}}"
 BUILD_MINIMAL="{{BUILD_MINIMAL}}"
