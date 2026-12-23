@@ -21,7 +21,7 @@ WORK_DIR="/var/tmp/opi5max-memperf-work"
 DIST_DIR=""
 OB_REF="next"
 RELEASE="resolute"
-IMAGE_VARIANT="server"
+IMAGE_VARIANT="desktop"
 DDR_MODE="2750"
 PIN_UPSTREAM="no"
 PROXY=""
@@ -38,7 +38,7 @@ Usage: sudo bash scripts/build_upstream.sh [options]
   --dist-dir PATH          Output directory for final .img / .sha256 / provenance.json (default: <repo-root>/dist)
   --ob-ref REF             orangepi-build branch or commit SHA (default: next)
   --release NAME           resolute | trixie (default: resolute)
-  --image-variant NAME     server | minimal | desktop (default: server)
+  --image-variant NAME     desktop | server | minimal (default: desktop)
   --ddr MODE               2750 (official highest LPDDR5 profile, default) | stock
   --pin-upstream yes|no    yes = also pin kernel source to manifest orangepi_kernel.pinned_ref (default: no = track branch HEAD)
   --proxy URL              Optional HTTP(S) proxy for upstream fetches (default: empty = direct)

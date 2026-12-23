@@ -140,7 +140,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ob-ref", default="next")
     ap.add_argument("--release", default="resolute", choices=["resolute", "trixie"])
-    ap.add_argument("--image-variant", default="server", choices=["server", "minimal", "desktop"])
+    ap.add_argument("--image-variant", default="desktop", choices=["desktop", "server", "minimal"])
     ap.add_argument("--ddr", default="2750", choices=["2750", "stock"])
     ap.add_argument("--pin-upstream", default="no", choices=["yes", "no"])
     ap.add_argument("--proxy", default="", help="HTTP(S) proxy URL for downloads (e.g. http://127.0.0.1:7890)")

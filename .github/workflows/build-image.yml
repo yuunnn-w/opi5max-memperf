@@ -15,13 +15,13 @@ name: build-image
           - trixie
         default: resolute
       image_variant:
-        description: 'Image variant (server/minimal build much faster than desktop)'
+        description: 'Image variant (default desktop = Ubuntu desktop image for Release)'
         type: choice
         options:
+          - desktop
           - server
           - minimal
-          - desktop
-        default: server
+        default: desktop
       ddr:
         description: 'LPDDR5 profile (2750 = official highest tier via ddrbin_tool.py; stock = keep upstream params)'
         type: choice
@@ -34,11 +34,11 @@ name: build-image
         type: boolean
         default: false
       publish_release:
-        description: 'Also publish compressed image to rolling Release tag memperf-latest'
+        description: 'Publish compressed image to a new GitHub Release and prune old releases (keep latest 2)'
         type: boolean
-        default: false
+        default: true
   schedule:
-    - cron: '37 3 * * *'   # Daily at 03:37 UTC: build latest upstream orangepi-build + linux-orangepi
+    - cron: '37 3 * * *'   # Daily at 03:37 UTC: build latest upstream desktop image, publish Release, keep only 2 releases
 
 permissions:
   contents: write
@@ -57,7 +57,7 @@ jobs:
 
       - name: Free runner disk space (required for full orangepi-build)
         run: |
-          # GitHub hosted runners start with ~19-20 GiB free; full RK3588 image builds need 40-60 GiB.
+          # GitHub hosted runners start with ~19-20 GiB free; full RK3588 desktop image builds need 40-60 GiB.
           # These preinstalled SDKs are not used by native orangepi-build (only affects this ephemeral runner VM).
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/dotnet \
                       /opt/microsoft /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
@@ -81,7 +81,7 @@ jobs:
             PIN_ARG="no"
           fi
           # build_upstream.sh runs ./build.sh natively as root (loop mount, chroot, debootstrap).
-          # Remaining host dependencies are installed by orangepi-build's own hostdeps step.
+          # Default variant is desktop (Ubuntu desktop GNOME image) for Release distribution.
           sudo -E env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
             bash scripts/build_upstream.sh \
               --repo-root "${GITHUB_WORKSPACE}" \
@@ -89,49 +89,48 @@ jobs:
               --dist-dir "${GITHUB_WORKSPACE}/dist" \
               --ob-ref "${{ inputs.ob_ref || 'next' }}" \
               --release "${{ inputs.release || 'resolute' }}" \
-              --image-variant "${{ inputs.image_variant || 'server' }}" \
+              --image-variant "${{ inputs.image_variant || 'desktop' }}" \
               --ddr "${{ inputs.ddr || '2750' }}" \
               --pin-upstream "${PIN_ARG}"
 
-      - name: Prepare compressed Release assets (split into <2 GiB parts if needed)
+      - name: Prepare compressed Release assets (xz, split into <2 GiB parts if needed)
+        # release_assets/ contains ONLY compressed image data (.img.xz or .part-* chunks) + checksums/metadata.
+        # Never puts uncompressed multi-GB .img files into release_assets/.
         run: python3 scripts/prepare_release_assets.py --dist-dir dist --out-dir release_assets
 
-      - name: Upload raw image as GitHub Actions artifact
+      - name: Upload lightweight build reports as artifact (save GitHub storage space)
+        # Image binaries are distributed exclusively via GitHub Releases (compressed xz), never duplicated
+        # as raw 9 GB .img files in Actions Artifacts, to minimize GitHub storage usage.
         uses: actions/upload-artifact@v4
         with:
-          name: orangepi-5-max-memperf-${{ inputs.image_variant || 'server' }}-ddr${{ inputs.ddr || '2750' }}-run${{ github.run_number }}
+          name: build-reports-${{ inputs.image_variant || 'desktop' }}-run${{ github.run_number }}
           path: |
-            dist/*_memperf.img
-            dist/*_memperf.img.sha256
             dist/provenance.json
             dist/verify_report.json
             dist/ddr_patch_report.json
             dist/protocol_check.json
-          if-no-files-found: error
+            dist/*_memperf.img.sha256
+          if-no-files-found: warn
           retention-days: 7
-          compression-level: 1
 
-      - name: Publish to rolling GitHub Release (memperf-latest)
+      - name: Publish new GitHub Release with compressed image
+        id: rel
         if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="memperf-latest"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "opi5max-memperf latest patched image" --notes-file release_assets/RELEASE_NOTES.md
-          else
-            gh release edit "$TAG" --title "opi5max-memperf latest patched image ($(date -u +%Y-%m-%d))" --notes-file release_assets/RELEASE_NOTES.md
-          fi
+          TAG="memperf-$(date -u +%Y%m%d-%H%M%S)-r${{ github.run_number }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          TITLE="Orange Pi 5 Max memperf ${{ inputs.image_variant || 'desktop' }} ${{ inputs.release || 'resolute' }} ($(date -u +%Y-%m-%d))"
 
-          # Remove stale assets from previous builds (e.g. old .part-02 when new image fits in one file)
-          mapfile -t OLD_ASSETS < <(gh release view "$TAG" --json assets -q '.assets[].name')
-          for old in "${OLD_ASSETS[@]}"; do
-            [[ -z "$old" ]] && continue
-            if [[ ! -f "release_assets/$old" ]]; then
-              echo "Deleting stale release asset: $old"
-              gh release delete-asset "$TAG" "$old" --yes
-            fi
-          done
-
+          # Create as draft so users never see a half-uploaded release; publish only after all compressed assets are up.
+          gh release create "$TAG" --draft --title "$TITLE" --notes-file release_assets/RELEASE_NOTES.md
           gh release upload "$TAG" release_assets/* --clobber
+          gh release edit "$TAG" --draft=false --latest
+
+      - name: Prune old releases (keep only the latest 2 published releases)
+        if: ${{ success() && (github.event_name == 'schedule' || inputs.publish_release) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/prune_releases.py --keep 2 --keep-tag "${{ steps.rel.outputs.tag }}"

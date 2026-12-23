@@ -85,24 +85,29 @@ opi5max-memperf/
 5. 用上游 `compilation.sh` 原样的 `lsdiff` 清理 + `patch --batch -p1 -N` 流程打内核补丁（严格判错，等价于 `EXIT_PATCHING_ERROR=yes`）；
 6. 拷入合并后的 `.config` 跑 `make olddefconfig` 并断言 4 个配置键保持 `=y`，交叉编译 `drivers/devfreq/rockchip_dmc.o` 与 `rockchip/rk3588-orangepi-5-max.dtb`，用 `dtc` 验证 DTB 含 `rockchip,rk3588-dmc`。
 
-### 3.2 `build-image`（完整最新镜像构建，产出可直接烧录的 `.img`）
+### 3.2 `build-image`（完整最新镜像构建，默认产出 Ubuntu 桌面版压缩镜像并自动维护 Release）
+
+**默认策略（按用户要求配置）**：
+- 默认构建变体是 **Ubuntu 桌面版（`desktop`）**，默认 DDR 档位为官方最高档 **`2750`**（PLL 实锁 2736 MHz）。
+- **每次构建成功后自动新建并发布一份 Release**，附件只包含**压缩后的镜像**（`xz -T0 -2` 压缩的 `.img.xz`；若超过 GitHub Release 单资产 **2 GiB** 硬上限，自动切成 **1.9 GB** 大小的 `*.part-0001` 等分卷，**每个分卷都小于 2 GiB 可直接下载**）以及校验与溯源文本文件（`SHA256SUMS.txt`、`raw_image_sha256.txt`、`provenance.json`、含重组/解压/烧录步骤的 `RELEASE_NOTES.md`）。**Release 里绝不放未压缩的 9 GB `.img`**。发布流程采用“先建草稿 → 传完所有压缩附件 → 转为正式发布并设为 `--latest`”，下载者不会碰到只传了一半的 Release。
+- **自动清理只保留最近两份已发布 Release**：发布成功后立即运行 `scripts/prune_releases.py`，按创建时间只保留最新 **2** 份已发布的 `memperf-` 前缀 Release，删除更老 Release 及其大附件以节约 GitHub 存储空间（只删 Release 资产，不删除 git tag/commit 引用；**不会动草稿 Release 或任何非 `memperf-` 前缀的手动 Release**，且本次刚发布的 tag 强制保护必留）。
 
 触发方式：
-- **手动触发**：Actions → `build-image` → `Run workflow`，可配置：
-  - `release`：`resolute`（默认，对应官方 Ubuntu resolute 镜像）或 `trixie`
-  - `image_variant`：`server`（默认，最省时间和空间）/ `minimal` / `desktop`（桌面版在 GitHub 免费 runner 上耗时长、体积大，见下方注意事项）
+- **手动触发**：Actions → `build-image` → `Run workflow`：
+  - `image_variant`：`desktop`（**默认**）/ `server` / `minimal`
+  - `release`：`resolute`（默认，对应官方 Ubuntu resolute 桌面镜像）或 `trixie`
   - `ddr`：`2750`（默认官方最高档）或 `stock`
-  - `pin_upstream`：`false`（默认，跟踪 `orangepi-build` `next` 和 `orange-pi-7.3` 分支最新 HEAD）；设为 `true` 则锁定 `manifest.json` 中记录的 commit
-  - `publish_release`：`true` 时发布到滚动 Release `memperf-latest`
-- **每日定时**：每天 `03:37 UTC` 自动构建一次最新上游镜像（`--ddr 2750`、`server` 默认档）并发布到滚动 Release `memperf-latest`。
+  - `pin_upstream`：`false`（默认跟踪上游最新分支）；`true` 锁定 `manifest.json` 固定 commit
+  - `publish_release`：`true`（**默认开启**，发布 Release 并清理只留最新两份）；取消勾选则只构建和上传轻量报告不发 Release
+- **每日定时**：每天 `03:37 UTC` 自动构建一次最新上游 **Ubuntu 桌面版（DDR 2750）** 镜像，发布 Release 并自动清理只留最近两份。
 
-**产物位置与命名：**
-- **Actions Artifacts**（每次构建都有，保留 7 天）：未压缩可直接烧录的 `*_memperf.img`、`.img.sha256`、`provenance.json`（构建溯源：上游 commit、BL31/工具 SHA256、补丁哈希、DDR 前后参数）、`verify_report.json`、`ddr_patch_report.json`、`protocol_check.json`。
-- **滚动 Release `memperf-latest`**（定时构建或 `publish_release=true` 时更新）：用 `xz -T0 -2` 压缩的 `.img.xz`（若超过 GitHub Release 单资产 **2 GiB** 硬上限，自动切成 **1.9 GB** 分卷 `*.part-01` 等，旧分卷会自动清理），附带 `SHA256SUMS.txt`、`provenance.json` 和含重组/解压/烧录步骤的 Release Notes。
+**产物与存储占用控制：**
+- **GitHub Release（唯一的镜像下载入口，最多 2 份压缩镜像）**：`*.img.xz`（或 `*.part-0001` 等分卷）+ 校验/溯源文件。下载多个分卷时在 Linux 下执行 `LC_ALL=C cat 文件名.img.xz.part-* > 镜像.img.xz && xz -d 镜像.img.xz`，再按 `raw_image_sha256.txt` 校验原始镜像 SHA256（Release Notes 里也附了现成命令）。
+- **Actions Artifacts（只放几 KB–几 MB 的轻量报告，不再传 9 GB 原始 `.img`）**：`provenance.json`、`verify_report.json`、`ddr_patch_report.json`、`protocol_check.json`、`.img.sha256`（保留 7 天）。这样 GitHub 存储里不会同时堆积多份未压缩大镜像。
 
-**GitHub 托管 runner 的现实限制（已做针对性处理，但首次跑需留意）：**
-- **磁盘**：GitHub `ubuntu-24.04` runner 默认只剩约 19 GB 空闲，完整 `orangepi-build` 需要 40–60 GB。`build-image.yml` 第一步会清理 runner 上预装的 Android SDK、dotnet、GHC、CodeQL 缓存等非构建必需软件腾出约 30 GB 空间（只影响一次性虚拟机本身）。
-- **时长**：单 job 超时上限设为 GitHub 最大值 `360` 分钟（6 小时）。在 4 核 runner 上从头编译 7.3 内核 + U-Boot + debootstrap rootfs，`server`/`minimal` 变体通常能在时限内完成，但 `desktop`（GNOME 桌面组包下载量大）有可能接近或超过 6 小时。如果超时，建议改用 `server`/`minimal` 或自托管 runner（self-hosted runner 可保留编译缓存，第二次起会快很多）。
+**GitHub 托管 runner 的现实限制（已做针对性处理）：**
+- **磁盘**：GitHub `ubuntu-24.04` runner 默认只剩约 19 GB 空闲，完整 `orangepi-build` 桌面版构建需要约 40–60 GB。workflow 第一步清理预装的 Android SDK、dotnet、GHC、CodeQL 缓存等非构建必需软件腾出空间。
+- **时长**：单 job 超时上限设为 GitHub 最大值 `360` 分钟（6 小时）。在 4 核 runner 上从头编译 7.3 内核 + U-Boot + debootstrap + 安装 GNOME 桌面组，通常需要 1.5–3 小时（桌面版比 `server` 多一些软件包安装时间）。若想要更快的测试构建可手动选 `server`/`minimal`（手动选 `server` 且开启 `publish_release` 时其压缩镜像也会同样纳入“只保留最新两份”管理）。
 
 ---
 
@@ -121,10 +126,10 @@ opi5max-memperf/
 运行命令（PowerShell / CMD / Python 均可）：
 
 ```powershell
-# 默认：跟踪最新上游 next + orange-pi-7.3，官方 DDR 2750 档，resolute server 镜像
+# 默认：跟踪最新上游 next + orange-pi-7.3，官方 DDR 2750 档，resolute desktop（Ubuntu 桌面版）镜像
 C:/ProgramData/anaconda3/python scripts/build.py
 
-# 指定代理（例如本机代理 127.0.0.1:7890）和桌面版
+# 指定代理（例如本机代理 127.0.0.1:7890）构建桌面版
 C:/ProgramData/anaconda3/python scripts/build.py --proxy http://127.0.0.1:7890 --image-variant desktop
 
 # 锁定 manifest.json 中固定 commit（复现基线）
@@ -136,7 +141,7 @@ C:/ProgramData/anaconda3/python scripts/build.py --pin-upstream yes --clean yes
 ### 4.2 纯 Linux（原生或已进入 WSL shell 内）
 
 ```bash
-sudo bash scripts/build_upstream.sh --release resolute --image-variant server --ddr 2750
+sudo bash scripts/build_upstream.sh --release resolute --image-variant desktop --ddr 2750
 # 如需代理可加 --proxy http://127.0.0.1:7890；构建目录必须在 Linux 原生文件系统且不含空格：
 sudo bash scripts/build_upstream.sh --work-dir /var/tmp/opi5max-memperf-work --dist-dir "$PWD/dist"
 ```

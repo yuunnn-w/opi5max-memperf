@@ -90,6 +90,9 @@ def main() -> int:
 
 Built automatically from upstream `orangepi-xunlong/orangepi-build` with native `userpatches` overlay, Rockchip official BL31, and DDR 2750 profile.
 
+- Image variant: `{prov.get('options', {}).get('image_variant', 'desktop')}`
+- Ubuntu release: `{prov.get('options', {}).get('release', 'resolute')}`
+
 - Upstream `orangepi-build` commit: `{prov['orangepi_build']['resolved_head']}`
 - Kernel tracking: `{prov['kernel_source']['tracking_mode']}` (branch `{prov['kernel_source']['upstream_branch']}`, manifest pinned ref `{prov['kernel_source']['manifest_pinned_ref'][:12]}`)
 - Rockchip `rkbin` ref: `{prov['rockchip_upstream']['rkbin_ref'][:12]}` (BL31 sha256 `{prov['rockchip_upstream']['bl31_elf_sha256'][:16]}...`)

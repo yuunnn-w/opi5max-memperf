@@ -37,12 +37,12 @@ Default DMC governor is `performance` (max frequency immediately). Switching to 
 - Fetches official Rockchip resources + Orange Pi kernel tarball, verifies SHA256, cross-checks SMC constants and `share_params` ABI against Rockchip's official `develop-6.1` source.
 - Clones upstream `orangepi-build`, runs `apply_overlay.py` (asserts `git diff --name-only` is empty), applies kernel patches via upstream's exact `lsdiff`/`patch -p1 -N` pipeline, runs `make olddefconfig` (asserts the 4 config keys remain `=y`), and cross-compiles `drivers/devfreq/rockchip_dmc.o` and `rk3588-orangepi-5-max.dtb` (`dtc` check for `rockchip,rk3588-dmc`).
 
-### `build-image.yml` — full patched OS image build
-- Runs on manual `workflow_dispatch` (inputs: `ob_ref`, `release` = `resolute`/`trixie`, `image_variant` = `server`/`minimal`/`desktop`, `ddr` = `'2750'`/`'stock'`, `pin_upstream` bool, `publish_release` bool) and daily on schedule (`cron: '37 3 * * *'`).
-- Runs `sudo bash scripts/build_upstream.sh` on `ubuntu-24.04` with `EXIT_PATCHING_ERROR=yes`, `NO_APT_CACHER=yes`, and non-interactive `userpatches/config-default.conf`. Kernel source is fetched by `orangepi-build` itself from `linux-orangepi` (`branch:orange-pi-7.3`, or pinned commit when `pin_upstream` is enabled via `KERNELBRANCH="commit:<sha>"` in `lib.config`).
-- Runner housekeeping: frees ~30 GB of preinstalled SDK space (Android SDK, dotnet, GHC, etc.) because `orangepi-build` needs 40–60 GB; `timeout-minutes: 360` (GitHub's 6-hour job cap). `server`/`minimal` variants build much faster than `desktop`; use a self-hosted runner if you want incremental caches or desktop builds without risking the 6-hour cap.
-- **Artifacts** (every run, 7-day retention): raw flashable `*_memperf.img`, `.sha256`, `provenance.json`, `verify_report.json`, `ddr_patch_report.json`, `protocol_check.json`.
-- **Rolling Release `memperf-latest`** (on schedule or when `publish_release=true`): `.img.xz` compressed with `xz -T0 -2` (automatically split into 1.9 GB parts when above GitHub's 2 GiB release asset limit, with stale parts deleted on update), `SHA256SUMS.txt`, `provenance.json`, and release notes with exact reassembly / checksum / flash commands.
+### `build-image.yml` — full patched OS image build (Ubuntu desktop by default)
+- Defaults are set for desktop distribution: `image_variant` = **`desktop`** (Ubuntu desktop GNOME image; `server`/`minimal` still selectable manually), `ddr` = **`'2750'`**, `release` = `resolute` (or `trixie`), and `publish_release` = **`true`**. Runs on manual `workflow_dispatch` and daily on schedule (`cron: '37 3 * * *'`, which also builds `desktop` with DDR 2750 and publishes a release).
+- **Compressed images only in Releases**: `prepare_release_assets.py` compresses the built `.img` with `xz -T0 -2`. If the `.xz` exceeds GitHub's hard 2 GiB per-asset limit, it is automatically split into 1.9 GB chunks (`*.part-0001`, etc.) so every file is directly downloadable. `release_assets/` never contains uncompressed `.img` files. Each release also gets `SHA256SUMS.txt`, `raw_image_sha256.txt`, `provenance.json`, and `RELEASE_NOTES.md` with exact reassembly/decompress/verify commands (`LC_ALL=C cat ...part-* > image.img.xz`, `xz -d`, `sha256sum -c`).
+- **Publish flow & keeping only the latest 2 releases**: each successful run creates a unique tag `memperf-<UTC-timestamp>-r<run_number>` as a draft, uploads all compressed assets, then marks it published with `--draft=false --latest` (so nobody downloads a half-uploaded release). Immediately afterwards, `scripts/prune_releases.py` lists published releases and **keeps only the newest 2 `memperf-` releases** (deleting older release entries and their binary assets via `gh release delete --yes` without `--cleanup-tag`, so git tags/commits are untouched). It never deletes drafts or non-`memperf-` releases, and always protects `--keep-tag` (the just-published release).
+- **Storage savings**: Actions Artifacts only upload small build reports (`provenance.json`, verification reports, `.sha256`, 7-day retention) — raw 9 GB images are not duplicated into Artifacts.
+- Runs `sudo bash scripts/build_upstream.sh` on `ubuntu-24.04` with `EXIT_PATCHING_ERROR=yes`, `NO_APT_CACHER=yes`, non-interactive `userpatches/config-default.conf`, and pre-step runner disk cleanup. `timeout-minutes: 360` (GitHub 6h cap; desktop builds take ~1.5–3 h on hosted runners).
 
 ---
 
@@ -50,7 +50,7 @@ Default DMC governor is `performance` (max frequency immediately). Switching to 
 
 ### From Windows (automates WSL2, safe with non-ASCII repo paths)
 ```powershell
-# Default: latest upstream next + orange-pi-7.3, DDR 2750, resolute server image
+# Default: latest upstream next + orange-pi-7.3, DDR 2750, resolute desktop image
 python scripts/build.py
 
 # With local proxy and desktop variant
@@ -63,7 +63,7 @@ python scripts/build.py --pin-upstream yes --clean yes
 
 ### On native Linux / inside a WSL shell
 ```bash
-sudo bash scripts/build_upstream.sh --release resolute --image-variant server --ddr 2750 \
+sudo bash scripts/build_upstream.sh --release resolute --image-variant desktop --ddr 2750 \
   --work-dir /var/tmp/opi5max-memperf-work --dist-dir "$PWD/dist"
 ```
 
