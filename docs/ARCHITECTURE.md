@@ -70,7 +70,7 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 - 入口地址 `e_entry = 0x60000`；
 - 3 个非空 `PT_LOAD` 段：`0x60000`（文件大小 `0x246cc`，最大段）、`0xf0000`（`0x6000`，`.ddr_m0_bin`）、`0xff100000`（`0x9000`，PMU SRAM 代码段）。
 
-上游 U-Boot 的 `decode_bl31.py` 读取环境变量 `BL31`（`os.environ`）指定的 ELF，把各 `PT_LOAD` 段拆出并按大小降序生成 `atf-1..3` 节点和 `u-boot.its`，再由 `mkimage` 打包成 `u-boot.itb`。因此本项目通过 `userpatches/lib.config` 同时导出 `BL31` / `BL31_PATH` 并替换 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数即可原生替换 BL31，无需手动重打包 FIT。
+上游 U-Boot 的 `decode_bl31.py` 读取环境变量 `BL31`（`os.environ`）指定的 ELF，把各 `PT_LOAD` 段拆出并按大小降序生成 `atf-1..3` 节点和 `u-boot.its`，再由 `mkimage` 打包成 `u-boot.itb`。本项目在 `userpatches/lib.config` 中同时导出 `BL31` / `BL31_PATH` 并替换 `UBOOT_TARGET_MAP` 的 `BL31=` 参数，并在镜像构建完成后用纯 Python 脚本 `scripts/patch_bl31_image.py` 对扇区 16384 的 FIT 做确定性后处理（见 5.4 节），保证最终 `.img` 的 FIT 包含官方 BL31 段。
 
 ### 3.3 内核侧缺失项与平台固定设计参数
 
@@ -190,7 +190,7 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 3. 克隆/更新 `orangepi-build`（默认跟踪 `next` HEAD；`--pin-upstream yes` 时固定到 `manifest.json` 的 `pinned_ref`）。
 4. 运行 `apply_overlay.py` 写入 `userpatches`（固定模式额外传 `--kernel-commit` 固定内核源码）。
 5. 执行上游 `./build.sh`：`EXIT_PATCHING_ERROR=yes` 保证任何内核补丁打不上都会立即报错退出，不会产出漏补丁的镜像；`COMPRESS_OUTPUTIMAGE=no` 输出原始 `.img`；显式传入 `DEST_LANG=en_US.UTF-8`。上游 `debootstrap.sh` 的 `create_rootfs_cache` 对 resolute GNOME 使用 `target_locales=("$DEST_LANG", "zh_CN.UTF-8")` 调用 `locale-gen "${target_locales[@]}"`，而 `locale-gen` 只要第一个参数为空串就会转入无参数分支去生成 `/var/lib/locales/supported.d/` 与 `/etc/locale.gen` 的全部语言环境（约 480 个），在 QEMU arm64 模拟下单线程生成需数小时。因此模板和 CLI 都固定非空 `DEST_LANG`，只生成这 2 种语言环境。内核源码与工具链均由上游 `orangepi-build` 自己拉取管理。
-6. 找到本次构建生成的 `.img`，移动到 `dist/<原名>_memperf.img`（跨文件系统时自动回退稀疏拷贝）。当 `--ddr 2750` 时运行 `patch_ddr_image.py` 写入 `config/ddr-2750.params`；当 `--ddr stock` 时运行 `patch_ddr_image.py --stock` 仅记录原参数并生成 SHA256，不改 DDR 频率参数。
+6. 找到本次构建生成的 `.img`，移动到 `dist/<原名>_memperf.img`（同盘优先 `mv` 改名，跨盘回退稀疏拷贝）。随后先运行 `patch_bl31_image.py` 规范化 FIT 中的官方 BL31 段（生成 `bl31_fit_report.json`）；当 `--ddr 2750` 时再运行 `patch_ddr_image.py` 写入 `config/ddr-2750.params`（同时生成最终整盘 `.img.sha256`），当 `--ddr stock` 时运行 `patch_ddr_image.py --stock` 保留上游 DDR 参数并生成 SHA256。
 7. 运行 `verify_built_image.py` 做只读成品校验并生成 `provenance.json`。
 
 CI 的 `build-image.yml` 使用 `--build-opt rootfs` 分两阶段调用该脚本：第一阶段 `./build.sh` 带上游 `BUILD_OPT=rootfs ROOT_FS_CREATE_ONLY=yes`（注意上游 `ROOT_FS_CREATE_ONLY` 只在交互菜单分支自动设置，CLI 需显式传入），在生成完整 `.tar.lz4` 根文件系统缓存包后立即退出，随后 workflow 用 `actions/cache/save@v4` 显式保存缓存；第二阶段 `--build-opt image`（默认行为，本地构建不变）在上游原生缓存命中时直接解包根文件系统并完成编译、打包、DDR 参数后处理与校验。
@@ -203,3 +203,13 @@ CI 的 `build-image.yml` 使用 `--build-opt rootfs` 分两阶段调用该脚本
 4. 默认传 `--ver_edit= `（单个空格）：触发官方脚本 `verinfo_editable.isspace()` 分支保留原始版本时间戳字符串，使后处理结果可复现（传 `--update-timestamp` 才更新时间戳）。
 5. 将修改后的 DDR blob 放回对应 RKNS 条目（保持原长度，尾部填充不变），重算该条目偏移 `+24` 处的 32 字节 SHA256，再重算整个 RKNS 头部签名哈希。
 6. 把完整 `idbloader` 写回 `.img` 的 `0x8000` 偏移并 `fsync`，立即重新读取整个 `idbloader` 做逐字节一致性比对、RKNS 哈希与 `lp5_freq`/`f1`/`f2`/`f3` 参数检查，最后生成整盘 `.img` 的 `.sha256` 文件。
+
+### 5.4 FIT 中官方 BL31 的确定性后处理（`scripts/patch_bl31_image.py`）
+
+上游 U-Boot `v2017.09-rk3588` 的 `fit_nodes.sh` 依赖 `decode_bl31.py`（脚本声明 `#!/usr/bin/env python2`），其拆分结果取决于运行环境是否有 `python2` 以及环境变量传递，失败时 stderr 只进 `compilation.log` 且不中断后续构建，可能产出不含 `atf-*` 节点的 `u-boot.itb`。为消除该不确定性，`patch_bl31_image.py` 在 `.img` 后处理阶段用纯 Python（标准库 + `fit_rk.py`）直接生成与 Rockchip `mkimage -E` 外部数据布局一致的标准 FIT：
+
+- 从 `.img` 现有 FIT（扇区 16384，`0x800000`）中提取 `uboot` 与 `fdt` 节点的原始字节和加载属性，**原样保留**；
+- 解析官方 `rk3588_bl31_v1.56.elf` 的 `PT_LOAD` 段，按文件大小降序生成 `atf-1`（最大段且加载地址等于 ELF 入口地址，`type = "firmware"`，`load = 0x60000`）、`atf-2`、`atf-3`（`type = "firmware"`，`load` 分别为各段 `p_paddr`），属性与 `fit_nodes.sh` 输出一致；
+- 每个镜像节点写入 `compression = "none"`、`data-offset`（相对 `base = align512(fdt_totalsize)` 的偏移，按 512 字节递增对齐）、`data-size` 和 `hash` 子节点（`algo = "sha256"`，`value` 为 32 字节原始 SHA256）；
+- `/configurations/conf` 写入 `firmware = "atf-1"`、`loadables = "uboot", "atf-2", "atf-3"`、`fdt = "fdt"`、`description` 与 `rollback-index`，并保留无 `value` 的 `signature` 元数据节点，使 FIT 节点属性树与官方可启动 FIT 完全一致；
+- 写入前检查新 FIT 不越过 rootfs 分区起始 LBA，且 FIT 末尾到 rootfs 之间的保留区域全部为零，绝不覆盖其它扇区数据；写入后立即从镜像重新读出校验所有 SHA256、`uboot`/`fdt` 未变及 BL31 各段字节完全一致（幂等，可重复执行）。

@@ -178,6 +178,7 @@ jobs:
             dist/provenance.json
             dist/verify_report.json
             dist/ddr_patch_report.json
+            dist/bl31_fit_report.json
             dist/protocol_check.json
             dist/*_memperf.img.sha256
           if-no-files-found: warn

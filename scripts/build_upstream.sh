@@ -218,7 +218,7 @@ if [[ "${BUILD_OPT}" == "rootfs" ]]; then
   exit 0
 fi
 
-echo "=== [6/7] Locate produced .img and apply DDR post-processing ==="
+echo "=== [6/7] Locate produced .img and apply BL31 FIT + DDR post-processing ==="
 mapfile -t IMG_CANDIDATES < <(find "${OB_DIR}" -type f -name "*.img" -path "*/output/images/*" -newer "${MARKER}" ! -name "*_memperf*" | sort)
 if [[ "${#IMG_CANDIDATES[@]}" -eq 0 ]]; then
   echo "ERROR: No built .img found under ${OB_DIR}/output/images newer than build start marker." >&2
@@ -236,6 +236,9 @@ if ! mv "${BUILT_IMG}" "${FINAL_IMG}" 2>/dev/null; then
   cp --sparse=always "${BUILT_IMG}" "${FINAL_IMG}" || cp "${BUILT_IMG}" "${FINAL_IMG}"
 fi
 sync
+
+BL31_REPORT="${DIST_DIR}/bl31_fit_report.json"
+python3 scripts/patch_bl31_image.py "${FINAL_IMG}" --report-json "${BL31_REPORT}"
 
 DDR_REPORT="${DIST_DIR}/ddr_patch_report.json"
 VERIFY_REPORT="${DIST_DIR}/verify_report.json"
