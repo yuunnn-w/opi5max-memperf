@@ -120,6 +120,12 @@ jobs:
             ls -1t "$CACHE_DIR"/*.tar.lz4 2>/dev/null | tail -n +3 | xargs -r rm -f || true
           fi
 
+      - name: Make cache files readable for cache save
+        if: ${{ success() }}
+        run: |
+          sudo chmod -R a+rX /var/tmp/opi5max-memperf-work/orangepi-build/external/cache/rootfs
+          sudo chmod -R a+rX /var/tmp/opi5max-memperf-ccache
+
       - name: Save rootfs cache immediately (independent of later stages)
         continue-on-error: true
         uses: actions/cache/save@v4
@@ -146,6 +152,10 @@ jobs:
               --ddr "${{ inputs.ddr || '2750' }}" \
               --pin-upstream "${PIN_ARG}" \
               --build-opt image
+
+      - name: Make ccache readable for cache save
+        if: ${{ success() }}
+        run: sudo chmod -R a+rX /var/tmp/opi5max-memperf-ccache
 
       - name: Save ccache after Stage 2
         if: ${{ success() }}
