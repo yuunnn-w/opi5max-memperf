@@ -332,7 +332,9 @@ def main() -> int:
     rknn_cache_lic = repo_root / ".cache/upstream/rknn-runtime/LICENSE"
     repo_rknn_lic = repo_root / "LICENSES/LICENSE.rknn-toolkit2"
     if rknn_cache_lic.is_file() and rknn_cache_lic.stat().st_size > 0:
-        if not repo_rknn_lic.exists() or rknn_cache_lic.read_bytes() != repo_rknn_lic.read_bytes():
+        upstream_lic = rknn_cache_lic.read_bytes().replace(b"\r\n", b"\n")
+        local_lic = repo_rknn_lic.read_bytes().replace(b"\r\n", b"\n") if repo_rknn_lic.exists() else None
+        if local_lic != upstream_lic:
             if args.latest:
                 repo_rknn_lic.write_bytes(rknn_cache_lic.read_bytes())
             else:
