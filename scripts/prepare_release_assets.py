@@ -95,6 +95,7 @@ Built automatically from upstream `orangepi-xunlong/orangepi-build` with native 
 
 - Image variant: `{prov.get('options', {}).get('image_variant', 'desktop')}`
 - Ubuntu release: `{prov.get('options', {}).get('release', 'resolute')}`
+- NPU driver: `{prov.get('options', {}).get('npu_driver', 'official')}`
 
 - Upstream `orangepi-build` commit: `{prov['orangepi_build']['resolved_head']}`
 - Kernel tracking: `{prov['kernel_source']['tracking_mode']}` (branch `{prov['kernel_source']['upstream_branch']}`, manifest pinned ref `{prov['kernel_source']['manifest_pinned_ref'][:12]}`)

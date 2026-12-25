@@ -22,10 +22,24 @@
 |---|---|---|
 | **BL31** | 从 `rockchip-linux/rkbin` 拉取 `rk3588_bl31_v1.56.elf`（固定 commit + SHA256 校验），`userpatches/lib.config` 同时导出 `BL31_PATH`、`BL31` 环境变量并替换 `UBOOT_TARGET_MAP` 中的 `BL31=` 参数；构建出 `.img` 后，再由纯 Python 脚本 `scripts/patch_bl31_image.py` 在扇区 16384 的 FIT 中确定性写入官方 BL31 的全部 `PT_LOAD` 段（保留原 FIT 中 `uboot`/`fdt` 字节与加载地址不变，重算各节点 SHA256 与配置项），不依赖上游 U-Boot 自带的 `python2` 拆段脚本 | 否 |
 | **内核补丁** | `patches/kernel/0001`：板级 DTS 使能 `&dfi`、新增 `dmc` 节点与 4 档 OPP（528 / 1068 / 1560 / 2750 MHz，官方电压三元组）。`0002`：新增 `drivers/devfreq/rockchip_dmc.c`（BL31 DDR SMC 通信、CM0 变频、电压联动、`devfreq-event` 未就绪时的 `-EPROBE_DEFER` 处理）及 Kconfig/Makefile 条目。由 `apply_overlay.py` 安装到 `userpatches/kernel/<KERNELPATCHDIR>/`，上游 `advanced_patch` 原生应用 | 否 |
-| **内核配置** | 读取上游 `linux-rockchip-rk3588-next.config`，仅合并 `config/kernel.fragment` 中的 3 项（`CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ=y`、`CONFIG_DEVFREQ_GOV_PERFORMANCE=y`、`CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y`），写入 `userpatches/<LINUXCONFIG>.config` | 否 |
+| **内核配置** | 读取上游 `linux-rockchip-rk3588-next.config`，合并 `config/kernel.fragment` 中的 3 项（`CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ=y`、`CONFIG_DEVFREQ_GOV_PERFORMANCE=y`、`CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y`）与所选 NPU 驱动片段 `config/npu-official.fragment` 或 `config/npu-mainline.fragment`，写入 `userpatches/<LINUXCONFIG>.config` | 否 |
 | **DDR 参数** | 构建出 `.img` 后，`scripts/patch_ddr_image.py` 调用官方 `ddrbin_tool.py` 修改 `idbloader` 内 DDR blob 的 `lp5_freq=2750`、`lp5_f1_freq_mhz=528`、`lp5_f2_freq_mhz=1068`、`lp5_f3_freq_mhz=1560`，其余参数保持不变；随后重算 RKNS 各段 SHA256 与头部哈希并写回扇区 64（`0x8000`） | 纯后处理，不修改 blob 代码 |
 
 默认 DMC governor 为 `performance`（锁定 2736 MHz，配套 `center` = 875 mV / `mem` = 750 mV）。也可在系统中切换为 `simple_ondemand`（`upthreshold=40`、`downdifferential=20`），实测空闲约 6 秒降至 528 MHz，内存负载下 1 秒内回升至 2736 MHz。
+
+### 1.1 NPU 驱动选项（`--npu-driver official|mainline`，默认 `official`）
+
+| 模式 | 说明 |
+|---|---|
+| `official`（默认） | 使用瑞芯微官方厂商 NPU 驱动 `drivers/rknpu`（v0.9.8，源自 `rockchip-linux/kernel` `develop-6.12` 并适配到 `orange-pi-7.3`，补丁位于 `patches/npu-official/0003`）。关闭开源 Rocket（`CONFIG_DRM_ACCEL_ROCKET` 未设置），启用 `CONFIG_ROCKCHIP_RKNPU=m`，将板级 NPU 设备树切换为厂商绑定，并开机自动加载 `rknpu`。同时通过上游原生 `userpatches/customize-image.sh` 与 `userpatches/overlay/` 安装官方 RKNN 闭源运行时 `librknnrt.so`（RKNN SDK V2.5.0，构建时从 `airockchip/rknn-toolkit2` 固定 commit 拉取并校验 SHA256，**仓库内不存放二进制**）及许可证文本。默认 devfreq governor 为 `performance`（锁定 OPP 最高档），可通过 `/sys/class/devfreq/fdab0000.npu/governor` 切换。 |
+| `mainline` | 使用 Linux 主线/上游内核自带的开源 Rocket NPU 驱动（`CONFIG_DRM_ACCEL_ROCKET=m`），只应用 DMC 补丁 `0001`、`0002` 与 `config/kernel.fragment`，保持上游原生 `rknn_core_*` 设备树与 `rocket.ko` 模块，不安装 `rknpu` 补丁、`librknnrt.so` 或相关配置。 |
+
+切换方式：
+- 本地构建：`sudo bash scripts/build_upstream.sh --npu-driver mainline ...` 或 `python scripts/build.py --npu-driver mainline`；
+- 手动叠加：`python3 scripts/apply_overlay.py --orangepi-build-dir ... --npu-driver mainline`（同一 `orangepi-build` 目录下切换模式会自动清理上一模式写入的补丁与 overlay 文件）；
+- CI：`build-image` 手动触发可选输入 `npu_driver`（`official` / `mainline`）。`push` 与 `repository_dispatch` 自动触发默认构建 `official`。
+
+两种模式均保留本项目的全部内存修复（BL31 v1.56、DMC 驱动与 OPP、DDR `lp5_freq=2750`），且 `build-image` 的 rootfs `.tar.lz4` 缓存可在两种模式间共享（NPU 用户态文件在缓存解包后的 `customize-image.sh` 阶段安装）。
 
 ---
 
@@ -38,10 +52,13 @@ opi5max-memperf/
 │   └── build-image.yml           # 完整镜像构建、压缩、发布 Release 并保留最新 2 份
 ├── patches/
 │   ├── kernel/                   # 0001 DTS/OPP 补丁、0002 DMC 驱动补丁、series
+│   ├── npu-official/             # official 模式的 0003 厂商 rknpu 驱动移植与 DT 补丁（GPL-2.0）
 │   └── orangepi-build/           # userpatches 集成说明
-├── overlay/                      # userpatches/lib.config 与 config-default.conf 模板
+├── overlay/                      # lib.config / config-default 模板与 official 模式 rootfs overlay
 ├── config/
-│   ├── kernel.fragment           # 3 个内核配置覆盖项
+│   ├── kernel.fragment           # 3 个共享 DMC 内核配置覆盖项
+│   ├── npu-official.fragment     # official NPU 驱动内核配置片段
+│   ├── npu-mainline.fragment     # mainline NPU 驱动内核配置片段
 │   └── ddr-2750.params           # 官方 DDR 2750 档四项 LPDDR5 参数
 ├── bench/                        # 板端带宽与数据完整性压测工具
 │   ├── bw_stress.c               # 非临时访存/libc memcpy 带宽 + 60 秒写读校验压测
@@ -75,7 +92,7 @@ sudo bash scripts/build_upstream.sh \
   --dist-dir "$PWD/dist"
 ```
 
-常用参数：`--release resolute|trixie`、`--image-variant desktop|server|minimal`、`--ddr 2750|stock`、`--pin-upstream yes|no`、`--proxy <url>`、`--clean yes`、`--kernel-config <LINUXCONFIG>`、`--kernel-patch-dir <KERNELPATCHDIR>`。完整列表见 `sudo bash scripts/build_upstream.sh --help`。
+常用参数：`--release resolute|trixie`、`--image-variant desktop|server|minimal`、`--ddr 2750|stock`、`--npu-driver official|mainline`（默认 `official`）、`--pin-upstream yes|no`、`--proxy <url>`、`--clean yes`、`--kernel-config <LINUXCONFIG>`、`--kernel-patch-dir <KERNELPATCHDIR>`。完整列表见 `sudo bash scripts/build_upstream.sh --help`。
 
 输出目录（`--dist-dir`）包含：
 - `*_memperf.img` 与 `.img.sha256`：最终镜像及校验和；
@@ -125,17 +142,17 @@ python3 /path/to/opi5max-memperf/scripts/verify_built_image.py /path/to/output/i
 ### 4.2 `check-patches`（快速兼容性检查）
 
 在 `ubuntu-24.04` 上执行，约 3–5 分钟：
-1. 拉取瑞芯微官方 `rkbin`、瑞芯微 `develop-6.1` 参考源码及 Orange Pi `orange-pi-7.3` 内核 tarball，按 `manifest.json` 校验 SHA256；
+1. 以 `official` 与 `mainline` 两个矩阵任务分别拉取所需资源（`official` 额外拉取并校验官方 `librknnrt.so` 与许可证）、瑞芯微参考源码及 Orange Pi 内核 tarball；
 2. 运行 `check_protocol_against_rockchip.py`，逐项核对 11 个 SMC 宏常量与 80 字节 `share_params` 结构体布局；
 3. 在上游 `orangepi-build` 检出上执行 `apply_overlay.py`，断言 `git diff --name-only` 为空（零 tracked 文件修改）；
 4. 按上游 `advanced_patch` 相同的 `lsdiff` + `patch --batch -p1 -N` 流程打内核补丁，执行 `make olddefconfig` 并断言 3 个配置键为 `=y`；
-5. 交叉编译 `drivers/devfreq/rockchip_dmc.o` 与 `rockchip/rk3588-orangepi-5-max.dtb`，并用 `dtc` 确认 DTB 包含 `rockchip,rk3588-dmc`。
+5. 交叉编译 `drivers/devfreq/rockchip_dmc.o` 与 `rockchip/rk3588-orangepi-5-max.dtb`；`official` 额外编译全部 `drivers/rknpu/*.o` 并确认 DTB 含 `rockchip,rk3588-rknpu` 与运行时 overlay，`mainline` 额外编译 `drivers/accel/rocket/*.o` 并确认 DTB 含 `rockchip,rk3588-rknn-core`。
 
 手动触发可选输入：`pin_upstream`（固定到 `manifest.json` commit）、`ob_ref`（`orangepi-build` 分支或 commit）。
 
 ### 4.3 `build-image`（完整镜像构建与发布）
 
-默认参数：`image_variant=desktop`（Ubuntu GNOME 桌面版）、`release=resolute`、`ddr=2750`。`push` 与 `repository_dispatch` 触发在构建成功后自动发布 Release；手动 `workflow_dispatch` 可通过 `publish_release` 选择是否发布，也可将 `ddr` 设为 `stock`（保留上游 DDR 参数，仅应用 BL31 与内核补丁）。
+默认参数：`image_variant=desktop`（Ubuntu GNOME 桌面版）、`release=resolute`、`ddr=2750`、`npu_driver=official`（手动 `workflow_dispatch` 可选 `mainline`）。`push` 与 `repository_dispatch` 触发在构建成功后自动发布 Release；手动 `workflow_dispatch` 可通过 `publish_release` 选择是否发布，也可将 `ddr` 设为 `stock`（保留上游 DDR 参数，仅应用 BL31 与内核补丁）。
 
 - **只发布压缩镜像**：`scripts/prepare_release_assets.py` 使用 `xz -T0 -2` 压缩 `.img`；若 `.xz` 超过 1.9 GB（GitHub Release 单资产上限为 2 GiB），自动切分为 `*.part-0001` 等分卷。Release 附件包含压缩镜像（或全部分卷）、`SHA256SUMS.txt`、`raw_image_sha256.txt`、`provenance.json` 和 `RELEASE_NOTES.md`（含重组、解压、校验命令），不包含未压缩的 `.img`。
 - **发布流程**：先创建 draft Release（tag 格式 `memperf-<UTC时间>-r<run_number>`），上传全部附件后再转为正式发布并设为 `--latest`，避免下载到上传未完成的 Release。
@@ -174,7 +191,7 @@ python3 scripts/check_upstream_dispatch.py
 - MBR 分区表有效，rootfs 分区偏移正确；
 - 扇区 64（`0x8000`）`idbloader` 为合法 RKNS 容器，所有内嵌 SHA256 与头部哈希通过，且 LPDDR5 `lp5_freq` / `f1` / `f2` / `f3` 与预期档位（`config/ddr-2750.params`）一致；
 - 扇区 16384（`0x800000`）U-Boot FIT 所有内嵌 SHA256 通过，且其中所有 `atf-*` 节点的加载地址与字节内容与官方 `rk3588_bl31_v1.56.elf` 的 `PT_LOAD` 段完全一致（确认打包的是官方 BL31 而非 mainline TF-A）；
-- 在 Linux root 下以 `mount -o ro,noload,loop` 挂载 rootfs（`finally` 中卸载），检查 `/boot/config-*` 包含 3 个目标配置项 `=y`、板级 DTB 含 `rockchip,rk3588-dmc`、`/lib/modules` 中存在内置或模块形式的 `rockchip_dmc`。
+- 在 Linux root 下以 `mount -o ro,noload,loop` 挂载 rootfs（`finally` 中卸载），检查 `/boot/config-*` 包含 3 个 DMC 配置项 `=y`、板级 DTB 含 `rockchip,rk3588-dmc`、`/lib/modules` 中存在内置或模块形式的 `rockchip_dmc`，并按 `--npu-driver official|mainline` 检查对应 NPU 配置、DTB compatible、模块文件（`rknpu.ko` 或 `rocket.ko`）及 `librknnrt.so`。
 
 `provenance.json` 记录本次构建使用的 `orangepi-build` commit、内核源码跟踪模式与固定 commit、瑞芯微 `rkbin` commit、BL31 与 `ddrbin_tool.py` 的 SHA256、各补丁与配置文件哈希，以及 DDR 参数修改前后的值和校验结论。
 
@@ -245,5 +262,6 @@ echo performance > /sys/class/devfreq/dmc/governor
 ## 9. 许可证
 
 - 项目原创脚本、模板、CI 配置、测试工具与文档：**MITNC-1.0（MIT + NO CLAUDE，`LicenseRef-MITNC-1.0`）**，见 `LICENSE` 与 `LICENSES/LICENSE.MITNC-1.0`。
-- `patches/kernel/` 下的内核补丁派生自 Linux / 瑞芯微 BSP GPL-2.0 代码，按 GPL-2.0 要求保持 **GPL-2.0** 许可证（`LICENSES/LICENSE.GPL-2.0`）。
+- `patches/kernel/` 与 `patches/npu-official/` 下的内核补丁派生自 Linux / 瑞芯微 BSP GPL-2.0 代码，按 GPL-2.0 要求保持 **GPL-2.0** 许可证（`LICENSES/LICENSE.GPL-2.0`）。
+- `official` 模式安装到镜像内的官方运行时 `librknnrt.so` 遵循瑞芯微专有许可（`LICENSES/LICENSE.rknn-toolkit2`），运行时文件不提交到 git，构建时从上游拉取并将许可证原文安装到目标系统。
 - 详细适用范围见 [`LICENSES/LICENSE-NOTES.md`](LICENSES/LICENSE-NOTES.md)。

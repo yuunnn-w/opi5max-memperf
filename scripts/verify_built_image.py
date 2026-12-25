@@ -79,7 +79,7 @@ def mounted_ro(image_path: Path, offset: int):
         shutil.rmtree(mnt, ignore_errors=True)
 
 
-def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
+def verify_rootfs(image_path: Path, rootfs_offset: int, npu_driver: str = "official") -> dict:
     res = {}
     with mounted_ro(image_path, rootfs_offset) as mnt:
         boot = mnt / "boot"
@@ -90,6 +90,7 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
             "CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND": "y",
         }
         cfg_hits = []
+        cfg_vals_by_file = {}
         for cf in cfg_files:
             vals = {}
             for line in cf.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -101,6 +102,7 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
                     vals[k] = "n"
             if all(vals.get(k) == v for k, v in wanted_cfg.items()):
                 cfg_hits.append(cf.name)
+            cfg_vals_by_file[cf.name] = vals
         res["kernel_config_files_checked"] = [f.name for f in cfg_files]
         res["kernel_config_dmc_pass"] = bool(cfg_hits)
         res["kernel_config_dmc_matching"] = cfg_hits
@@ -131,7 +133,48 @@ def verify_rootfs(image_path: Path, rootfs_offset: int) -> dict:
         res["dmc_builtin_or_module_files"] = builtin_hits + mod_ko_hits
         res["dmc_module_presence_pass"] = bool(builtin_hits or mod_ko_hits)
 
-    res["pass"] = bool(res["kernel_config_dmc_pass"] and res["dtb_dmc_pass"] and res["dmc_module_presence_pass"])
+        npu_cfg_ok = False
+        for cf_name in res["kernel_config_dmc_matching"]:
+            vals = cfg_vals_by_file.get(cf_name, {})
+            if npu_driver == "official":
+                npu_cfg_ok |= (vals.get("CONFIG_ROCKCHIP_RKNPU") in ("m", "y") and vals.get("CONFIG_DRM_ACCEL_ROCKET") in (None, "n"))
+            else:
+                npu_cfg_ok |= (vals.get("CONFIG_DRM_ACCEL_ROCKET") in ("m", "y") and vals.get("CONFIG_ROCKCHIP_RKNPU") not in ("m", "y"))
+        res["npu_kernel_config_pass"] = bool(npu_cfg_ok)
+
+        dtb_npu_str = False
+        dtb_rocket_str = False
+        for rel in res["dtb_dmc_matching"]:
+            raw = (mnt / rel).read_bytes()
+            if b"rockchip,rk3588-rknpu" in raw:
+                dtb_npu_str = True
+            if b"rockchip,rk3588-rknn-core" in raw:
+                dtb_rocket_str = True
+        rknpu_ko_hits = []
+        rocket_ko_hits = []
+        for moddir in sorted((mnt / "lib" / "modules").iterdir()) if (mnt / "lib" / "modules").is_dir() else []:
+            if not moddir.is_dir():
+                continue
+            for ko in moddir.rglob("rknpu.ko*"):
+                rknpu_ko_hits.append(str(ko.relative_to(mnt)))
+            for ko in moddir.rglob("rocket.ko*"):
+                rocket_ko_hits.append(str(ko.relative_to(mnt)))
+        runtime_so = (mnt / "usr/lib/librknnrt.so").is_file() or (mnt / "lib/librknnrt.so").is_file()
+        res["npu_driver_mode"] = npu_driver
+        res["npu_rknpu_ko_files"] = rknpu_ko_hits
+        res["npu_rocket_ko_files"] = rocket_ko_hits
+        res["npu_librknnrt_so_present"] = bool(runtime_so)
+        if npu_driver == "official":
+            res["npu_dtb_pass"] = dtb_npu_str
+            res["npu_module_pass"] = bool(rknpu_ko_hits)
+            res["npu_runtime_pass"] = bool(runtime_so)
+        else:
+            res["npu_dtb_pass"] = dtb_rocket_str
+            res["npu_module_pass"] = bool(rocket_ko_hits) and not rknpu_ko_hits
+            res["npu_runtime_pass"] = True
+        res["npu_pass"] = bool(res["npu_kernel_config_pass"] and res["npu_dtb_pass"] and res["npu_module_pass"] and res["npu_runtime_pass"])
+
+    res["pass"] = bool(res["kernel_config_dmc_pass"] and res["dtb_dmc_pass"] and res["dmc_module_presence_pass"] and res.get("npu_pass", False))
     return res
 
 
@@ -144,6 +187,7 @@ def main() -> int:
     ap.add_argument("--skip-bl31-check", action="store_true")
     ap.add_argument("--skip-rootfs-check", action="store_true")
     ap.add_argument("--report-json", default=None)
+    ap.add_argument("--npu-driver", default="official", choices=["official", "mainline"], help="Expected NPU driver in built image (default official)")
     args = ap.parse_args()
 
     img = Path(args.image).resolve()
@@ -213,7 +257,7 @@ def main() -> int:
         report["rootfs"] = {"skipped": "requires root on Linux for loop read-only mount"}
         print("  [skip] rootfs loop mount requires root on Linux (re-run with sudo/root to enable rootfs checks)")
     else:
-        rres = verify_rootfs(img, rootfs_offset)
+        rres = verify_rootfs(img, rootfs_offset, args.npu_driver)
         report["rootfs"] = rres
         print(f"  kernel config DMC flags OK: {rres['kernel_config_dmc_pass']} {rres['kernel_config_dmc_matching']}")
         print(f"  DTB rockchip,rk3588-dmc OK: {rres['dtb_dmc_pass']} {rres['dtb_dmc_matching']}")

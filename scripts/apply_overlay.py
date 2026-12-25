@@ -126,6 +126,8 @@ def main() -> int:
     ap.add_argument("--release", default="resolute", choices=["resolute", "trixie", "noble", "jammy"])
     ap.add_argument("--image-variant", default="desktop", choices=["server", "minimal", "desktop"])
     ap.add_argument("--use-ccache", default="yes", choices=["yes", "no"])
+    ap.add_argument("--npu-driver", default="official", choices=["official", "mainline"],
+                    help="NPU driver to integrate: official Rockchip RKNPU (default) or mainline open-source Rocket")
     args = ap.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
@@ -158,8 +160,10 @@ def main() -> int:
     up = ob / "userpatches"
     up.mkdir(parents=True, exist_ok=True)
 
-    # 1. Kernel config merged with fragment
+    # 1. Kernel config merged with shared fragment + NPU mode fragment
     fragment_text = (repo_root / "config/kernel.fragment").read_text(encoding="utf-8")
+    npu_frag_name = "npu-official.fragment" if args.npu_driver == "official" else "npu-mainline.fragment"
+    fragment_text += "\n" + (repo_root / "config" / npu_frag_name).read_text(encoding="utf-8")
     merged_cfg, merge_info = merge_kernel_config(upstream_kcfg.read_text(encoding="utf-8"), fragment_text)
     user_kcfg_path = up / f"{args.kernel_config}.config"
     user_kcfg_path.write_text(merged_cfg, encoding="utf-8", newline="\n")
@@ -180,6 +184,9 @@ def main() -> int:
             old_p.unlink()
 
     src_patches = sorted((repo_root / "patches/kernel").glob("*.patch"))
+    if args.npu_driver == "official":
+        src_patches += sorted((repo_root / "patches/npu-official").glob("*.patch"))
+        src_patches = sorted(set(src_patches), key=lambda p: p.name)
     if not src_patches:
         raise RuntimeError(f"No kernel patches found in {repo_root / 'patches/kernel'}")
     copied_patches = []
@@ -187,6 +194,65 @@ def main() -> int:
         rel = f"kernel/{args.kernel_patch_dir}/{sp.name}"
         shutil.copyfile(sp, up / rel)
         copied_patches.append(rel)
+
+    # 2b. Rootfs overlay payload and customize-image.sh for selected NPU driver mode.
+    # Uses upstream native customize_image() (runs after .tar.lz4 rootfs cache unpack in Stage 2),
+    # so upstream rootfs cache stays shared across NPU modes and switching leaves no stale files.
+    up_overlay = up / "overlay"
+    up_overlay.mkdir(parents=True, exist_ok=True)
+    for old_rel in old_state.get("copied_overlay_files", []):
+        old_f = up_overlay / old_rel
+        if old_f.is_file() or old_f.is_symlink():
+            old_f.unlink()
+    for d in sorted(up_overlay.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+        if d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+    customize_image_sh = up / "customize-image.sh"
+    if old_state.get("customize_image_managed") and customize_image_sh.is_file():
+        customize_image_sh.unlink()
+
+    copied_overlay_files = []
+    customize_image_managed = False
+    if args.npu_driver == "official":
+        manifest = json.loads((repo_root / "manifest.json").read_text(encoding="utf-8"))
+        rt_res = next(r for r in manifest["resources"] if r["id"] == "rknn-librknnrt-so")
+        lic_res = next(r for r in manifest["resources"] if r["id"] == "rknn-runtime-license")
+        rt_cache = repo_root / rt_res["local_cache"]
+        lic_cache = repo_root / lic_res["local_cache"]
+        if not rt_cache.is_file() or sha256_file(rt_cache) != rt_res["sha256"]:
+            raise RuntimeError(f"librknnrt.so missing or SHA256 mismatch at {rt_cache}; run scripts/fetch_upstreams.py first")
+        if not lic_cache.is_file() or sha256_file(lic_cache) != lic_res["sha256"]:
+            raise RuntimeError(f"RKNN runtime LICENSE missing or SHA256 mismatch at {lic_cache}")
+
+        static_overlay_root = repo_root / "overlay/rootfs-official"
+        for sp in sorted(static_overlay_root.rglob("*")):
+            if sp.is_file():
+                rel = sp.relative_to(static_overlay_root).as_posix()
+                dst = up_overlay / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(sp, dst)
+                copied_overlay_files.append(rel)
+
+        for src_f, rel_dst in ((rt_cache, "usr/lib/librknnrt.so"), (lic_cache, "usr/share/licenses/librknnrt/LICENSE")):
+            dst = up_overlay / rel_dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_f, dst)
+            if rel_dst.endswith(".so"):
+                dst.chmod(0o755)
+            copied_overlay_files.append(rel_dst)
+
+        ci_tpl = repo_root / "overlay/customize-image-rknpu.sh.template"
+        ci_text = ci_tpl.read_text(encoding="utf-8")
+        customize_image_sh.write_text(ci_text, encoding="utf-8", newline="\n")
+        customize_image_sh.chmod(0o755)
+        customize_image_managed = True
+        bash_for_check = shutil.which("bash")
+        if bash_for_check:
+            run([bash_for_check, "-n", str(customize_image_sh)])
+        print(f"[overlay] npu_driver=official: wrote {len(copied_overlay_files)} overlay files and customize-image.sh")
 
     # 3. lib.config + bash functional self-test
     lib_template = (repo_root / "overlay/lib.config.template").read_text(encoding="utf-8")
@@ -261,6 +327,9 @@ def main() -> int:
         "kernel_commit_pin": kernel_commit or None,
         "release": args.release,
         "image_variant": args.image_variant,
+        "npu_driver": args.npu_driver,
+        "copied_overlay_files": copied_overlay_files,
+        "customize_image_managed": customize_image_managed,
     }
     state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
@@ -270,6 +339,7 @@ def main() -> int:
     print(f"  BL31 ELF: {bl31_posix}")
     print(f"  kernel config overrides: {merge_info['override_keys']}")
     print(f"  kernel patches: {[p.name for p in src_patches]} -> userpatches/kernel/{args.kernel_patch_dir}/")
+    print(f"  npu_driver: {args.npu_driver}")
     return 0
 
 

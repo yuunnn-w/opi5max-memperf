@@ -24,6 +24,7 @@ RELEASE="resolute"
 IMAGE_VARIANT="desktop"
 BUILD_OPT="image"
 DDR_MODE="2750"
+NPU_DRIVER="official"
 PIN_UPSTREAM="no"
 PROXY=""
 CLEAN_OB="no"
@@ -42,6 +43,7 @@ Usage: sudo bash scripts/build_upstream.sh [options]
   --image-variant NAME     desktop | server | minimal (default: desktop)
   --build-opt MODE         image (full image, default) | rootfs (build rootfs .tar.lz4 cache only and exit 0)
   --ddr MODE               2750 (official highest LPDDR5 profile, default) | stock
+  --npu-driver NAME        official (Rockchip vendor RKNPU driver + RKNN runtime, default) | mainline (open-source Rocket NPU driver)
   --pin-upstream yes|no    yes = also pin kernel source to manifest orangepi_kernel.pinned_ref (default: no = track branch HEAD)
   --proxy URL              Optional HTTP(S) proxy for upstream fetches (default: empty = direct)
   --clean yes|no           yes = remove existing orangepi-build checkout in work-dir first (default: no)
@@ -60,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --image-variant) IMAGE_VARIANT="$2"; shift 2 ;;
     --build-opt) BUILD_OPT="$2"; shift 2 ;;
     --ddr) DDR_MODE="$2"; shift 2 ;;
+    --npu-driver) NPU_DRIVER="$2"; shift 2 ;;
     --pin-upstream) PIN_UPSTREAM="$2"; shift 2 ;;
     --proxy) PROXY="$2"; shift 2 ;;
     --clean) CLEAN_OB="$2"; shift 2 ;;
@@ -91,6 +94,10 @@ for p in "${REPO_ROOT}" "${WORK_DIR}" "${DIST_DIR}"; do
     exit 1
   fi
 done
+if [[ "${NPU_DRIVER}" != "official" && "${NPU_DRIVER}" != "mainline" ]]; then
+  echo "Invalid --npu-driver value: ${NPU_DRIVER} (expected official or mainline)" >&2
+  exit 2
+fi
 if [[ "${BUILD_OPT}" != "image" && "${BUILD_OPT}" != "rootfs" ]]; then
   echo "Invalid --build-opt value: ${BUILD_OPT} (expected image or rootfs)" >&2
   exit 2
@@ -126,8 +133,8 @@ FETCH_ARGS=()
 if [[ -n "${PROXY}" ]]; then
   FETCH_ARGS+=(--proxy "${PROXY}")
 fi
-python3 scripts/fetch_upstreams.py "${FETCH_ARGS[@]}"
-python3 scripts/verify_resources.py
+python3 scripts/fetch_upstreams.py --npu-driver "${NPU_DRIVER}" "${FETCH_ARGS[@]}"
+python3 scripts/verify_resources.py --npu-driver "${NPU_DRIVER}"
 
 echo "=== [2/7] Cross-check SMC protocol & share_params ABI against Rockchip official kernel source ==="
 python3 scripts/check_protocol_against_rockchip.py --report-json "${DIST_DIR}/protocol_check.json"
@@ -167,6 +174,7 @@ if [[ "${PIN_UPSTREAM}" == "yes" ]]; then
   K_COMMIT="$(python3 -c "import json; print(json.load(open('manifest.json'))['upstream_repos']['orangepi_kernel']['pinned_ref'])")"
   APPLY_ARGS+=(--kernel-commit "${K_COMMIT}")
 fi
+APPLY_ARGS+=(--npu-driver "${NPU_DRIVER}")
 python3 scripts/apply_overlay.py "${APPLY_ARGS[@]}"
 
 echo "=== [5/7] Run upstream ./build.sh (non-interactive) ==="
@@ -254,10 +262,10 @@ else
 fi
 
 echo "=== [7/7] Verify final image (read-only) ==="
-python3 scripts/verify_built_image.py "${FINAL_IMG}" --ddr-expected "${DDR_EXPECTED}" --report-json "${VERIFY_REPORT}"
+python3 scripts/verify_built_image.py "${FINAL_IMG}" --ddr-expected "${DDR_EXPECTED}" --npu-driver "${NPU_DRIVER}" --report-json "${VERIFY_REPORT}"
 
 END_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export FINAL_IMG OB_HEAD OB_REF START_TS END_TS KERNEL_CONFIG KERNEL_PATCH_DIR DDR_MODE PIN_UPSTREAM RELEASE IMAGE_VARIANT REPO_ROOT OB_DIR
+export FINAL_IMG OB_HEAD OB_REF START_TS END_TS KERNEL_CONFIG KERNEL_PATCH_DIR DDR_MODE NPU_DRIVER PIN_UPSTREAM RELEASE IMAGE_VARIANT REPO_ROOT OB_DIR
 python3 - <<'PY'
 import hashlib, json, os, subprocess
 from pathlib import Path
@@ -318,17 +326,21 @@ prov = {
         "rockchip_kernel_ref": manifest["upstream_repos"]["rockchip_kernel"]["pinned_ref"],
     },
     "patch_hashes": {
-        str(p.relative_to(repo_root)).replace("\\", "/"): sha256_file(p)
-        for p in sorted((repo_root / "patches/kernel").glob("*.patch"))
+        str(p.relative_to(repo_root)).replace(chr(92), "/"): sha256_file(p)
+        for d in ([repo_root / "patches/kernel", repo_root / "patches/npu-official"] if os.environ["NPU_DRIVER"] == "official" else [repo_root / "patches/kernel"])
+        for p in sorted(d.glob("*.patch"))
     },
     "config_hashes": {
         "config/kernel.fragment": sha256_file(repo_root / "config/kernel.fragment"),
+        "config/npu-official.fragment": sha256_file(repo_root / "config/npu-official.fragment"),
+        "config/npu-mainline.fragment": sha256_file(repo_root / "config/npu-mainline.fragment"),
         "config/ddr-2750.params": sha256_file(repo_root / "config/ddr-2750.params"),
     },
     "options": {
         "release": os.environ["RELEASE"],
         "image_variant": os.environ["IMAGE_VARIANT"],
         "ddr_mode": os.environ["DDR_MODE"],
+        "npu_driver": os.environ["NPU_DRIVER"],
         "kernel_config": os.environ["KERNEL_CONFIG"],
         "kernel_patch_dir": os.environ["KERNEL_PATCH_DIR"],
     },

@@ -188,6 +188,7 @@ def main() -> int:
     ap.add_argument("--latest", action="store_true", help="Resolve current branch HEADs via git ls-remote, fetch them, and update manifest.json")
     ap.add_argument("--force", action="store_true", help="Re-download even if cached SHA256 matches")
     ap.add_argument("--retries", type=int, default=5)
+    ap.add_argument("--npu-driver", default="official", choices=["official", "mainline"], help="Fetch resources needed for this NPU driver mode (default official)")
     args = ap.parse_args()
 
     proxy = args.proxy.strip() or None
@@ -202,7 +203,7 @@ def main() -> int:
     repos = manifest["upstream_repos"]
     if args.latest:
         print("=== Resolving latest upstream branch HEADs ===")
-        for key in ["orangepi_build", "orangepi_kernel", "rockchip_kernel", "rockchip_rkbin", "tinymembench"]:
+        for key in ["orangepi_build", "orangepi_kernel", "rockchip_kernel", "rockchip_rkbin", "tinymembench", "rknn_toolkit2", "rockchip_rknpu_driver_kernel"]:
             info = repos[key]
             new_ref = ls_remote(info["repo"], info["branch"], proxy)
             print(f"  {key} ({info['branch']}): {info['pinned_ref'][:12]} -> {new_ref[:12]}")
@@ -213,6 +214,10 @@ def main() -> int:
     print("=== Fetching resources from upstream ===")
     for res in manifest["resources"]:
         kind = res["kind"]
+        modes = res.get("npu_driver_modes")
+        if modes and args.npu_driver not in modes:
+            print(f"  [skip] {res['id']} (requires npu_driver in {modes}, current {args.npu_driver})")
+            continue
         if kind == "optional_kernel_tarball" and not args.with_kernel_tarball:
             print(f"  [skip] {res['id']} (pass --with-kernel-tarball to fetch)")
             continue
@@ -225,11 +230,14 @@ def main() -> int:
                 branch_key = "rockchip_kernel"
             elif kind == "optional_kernel_tarball":
                 branch_key = "orangepi_kernel"
+            elif "rknn-toolkit2" in res["upstream_repo"]:
+                branch_key = "rknn_toolkit2"
             if branch_key:
                 res["pinned_ref"] = repos[branch_key]["pinned_ref"]
                 ref = res["pinned_ref"]
                 if kind == "raw_file":
-                    res["url"] = f"https://raw.githubusercontent.com/rockchip-linux/rkbin/{ref}/{res['upstream_path']}"
+                    base = res["upstream_repo"].removesuffix(".git")
+                    res["url"] = f"{base.replace('https://github.com/', 'https://raw.githubusercontent.com/')}/{ref}/{res['upstream_path']}"
                 elif kind == "optional_kernel_tarball":
                     res["url"] = f"https://codeload.github.com/orangepi-xunlong/linux-orangepi/tar.gz/{ref}"
                 elif kind == "git_sparse_ref":
@@ -320,6 +328,15 @@ def main() -> int:
                 print("  Updated LICENSES/LICENSE.rkbin from fetched official rkbin LICENSE")
             else:
                 raise RuntimeError("LICENSES/LICENSE.rkbin differs from fetched upstream rkbin LICENSE; run with --latest to sync")
+
+    rknn_cache_lic = repo_root / ".cache/upstream/rknn-runtime/LICENSE"
+    repo_rknn_lic = repo_root / "LICENSES/LICENSE.rknn-toolkit2"
+    if rknn_cache_lic.is_file() and rknn_cache_lic.stat().st_size > 0:
+        if not repo_rknn_lic.exists() or rknn_cache_lic.read_bytes() != repo_rknn_lic.read_bytes():
+            if args.latest:
+                repo_rknn_lic.write_bytes(rknn_cache_lic.read_bytes())
+            else:
+                raise RuntimeError("LICENSES/LICENSE.rknn-toolkit2 differs from fetched upstream license")
 
     if args.latest:
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")

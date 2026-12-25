@@ -27,6 +27,10 @@ jobs:
   patch-and-compile-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        npu_driver: [official, mainline]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,12 +60,12 @@ jobs:
           fi
           echo "kernel_ref=${KREF}" >> "$GITHUB_OUTPUT"
           echo "ob_ref=${OBREF}" >> "$GITHUB_OUTPUT"
-          echo "Testing kernel commit: ${KREF}, orangepi-build ref: ${OBREF}"
+          echo "Testing kernel commit: ${KREF}, orangepi-build ref: ${OBREF}, npu_driver=${{ matrix.npu_driver }}"
 
-      - name: Fetch Rockchip rkbin, Rockchip develop-6.1 source and Orange Pi kernel tarball
+      - name: Fetch Rockchip resources and Orange Pi kernel tarball
         run: |
-          python3 scripts/fetch_upstreams.py --with-kernel-tarball --kernel-ref "${{ steps.refs.outputs.kernel_ref }}"
-          python3 scripts/verify_resources.py --require-tarball
+          python3 scripts/fetch_upstreams.py --with-kernel-tarball --kernel-ref "${{ steps.refs.outputs.kernel_ref }}" --npu-driver "${{ matrix.npu_driver }}"
+          python3 scripts/verify_resources.py --require-tarball --npu-driver "${{ matrix.npu_driver }}"
 
       - name: Cross-check SMC protocol against Rockchip official kernel source
         run: python3 scripts/check_protocol_against_rockchip.py
@@ -78,11 +82,12 @@ jobs:
             --orangepi-build-dir ob-src \
             --repo-root . \
             --release resolute \
-            --image-variant server
+            --image-variant server \
+            --npu-driver "${{ matrix.npu_driver }}"
           test -z "$(git -C ob-src diff --name-only)"
           echo "orangepi-build HEAD after overlay: $(git -C ob-src rev-parse HEAD)"
 
-      - name: Apply kernel patches with upstream pipeline and compile driver + DTB
+      - name: Apply kernel patches with upstream pipeline and compile NPU/DMC driver + DTB
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -96,7 +101,6 @@ jobs:
           # Exact commands used by orangepi-build advanced_patch / process_patch_file
           for p in $(ls "$PDIR"/*.patch | LC_ALL=C sort); do
             echo "Applying $(basename "$p")"
-            # Upstream process_patch_file ignores lsdiff/grep status, then checks patch's exit code.
             lsdiff -s --strip=1 "$p" | grep '^+' | awk '{print $2}' | xargs -I % sh -c 'rm -f %' || true
             if ! patch --batch -p1 -N < "$p"; then
               echo "ERROR: Patch failed (equivalent to EXIT_PATCHING_ERROR=yes): $(basename "$p")" >&2
@@ -104,7 +108,6 @@ jobs:
             fi
           done
 
-          # Exact config path used by orangepi-build compilation.sh when userpatches/<LINUXCONFIG>.config exists
           cp "$PDIR/../../linux-rockchip-rk3588-next.config" .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
@@ -118,11 +121,30 @@ jobs:
           dtc -I dtb -O dts arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-max.dtb -o /tmp/opi5-5max-built.dts
           grep -q 'rockchip,rk3588-dmc' /tmp/opi5-5max-built.dts
 
+          if [[ "${{ matrix.npu_driver }}" == "official" ]]; then
+            grep -q '^CONFIG_ROCKCHIP_RKNPU=m' .config || { echo "ERROR: CONFIG_ROCKCHIP_RKNPU not =m"; exit 1; }
+            grep -q '^# CONFIG_DRM_ACCEL_ROCKET is not set' .config || { echo "ERROR: ROCKET not disabled"; exit 1; }
+            objs=""
+            for c in drivers/rknpu/*.c; do objs="$objs ${c%.c}.o"; done
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" $objs
+            grep -q 'rockchip,rk3588-rknpu' /tmp/opi5-5max-built.dts
+            test -f "$PDIR/../../overlay/usr/lib/librknnrt.so"
+            test -x "$PDIR/../../customize-image.sh"
+          else
+            grep -Eq '^CONFIG_DRM_ACCEL_ROCKET=(m|y)' .config || { echo "ERROR: CONFIG_DRM_ACCEL_ROCKET not enabled"; exit 1; }
+            if grep -Eq '^CONFIG_ROCKCHIP_RKNPU=' .config; then echo "ERROR: RKNPU unexpectedly enabled"; exit 1; fi
+            objs=""
+            for c in drivers/accel/rocket/*.c; do objs="$objs ${c%.c}.o"; done
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" $objs
+            grep -q 'rockchip,rk3588-rknn-core' /tmp/opi5-5max-built.dts
+            test ! -f "$PDIR/../../overlay/usr/lib/librknnrt.so"
+            test ! -f "$PDIR/../../customize-image.sh"
+          fi
+
           {
-            echo "### check-patches smoke result: PASS"
+            echo "### check-patches smoke result (${{ matrix.npu_driver }} NPU): PASS"
             echo "- Tested Orange Pi kernel commit: \`${{ steps.refs.outputs.kernel_ref }}\`"
-            echo "- Kernel version in Makefile: $(head -n 4 Makefile | tr '\n' ' ')"
             echo "- Patches applied cleanly with upstream lsdiff + patch -p1 -N pipeline"
-            echo "- DMC driver compiled cleanly: drivers/devfreq/rockchip_dmc.o"
-            echo "- Board DTB compiled and contains rockchip,rk3588-dmc"
+            echo "- DMC driver compiled cleanly; NPU driver (${{ matrix.npu_driver }}) objects compiled cleanly"
+            echo "- Board DTB compiled and matches expected NPU compatible"
           } >> "$GITHUB_STEP_SUMMARY"

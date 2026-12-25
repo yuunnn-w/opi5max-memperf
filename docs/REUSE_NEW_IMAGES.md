@@ -77,7 +77,7 @@ git diff manifest.json   # 检查变更后提交
    合并时必须保留的核心语义：
    - `0001`：使能 `&dfi`；`dmc` 节点的 `compatible = "rockchip,rk3588-dmc"`、`interrupts`（SPI 73）/`interrupt-names = "complete"`、`devfreq-events = <&dfi>`、`clocks`、`center-supply`/`mem-supply`、`governor = "performance"` 以及 4 档 `dmc_opp_table` OPP 频率和电压三元组。
    - `0002`：`drivers/devfreq/rockchip_dmc.c` 文件内容、`Kconfig` 中 `ARM_ROCKCHIP_DMC_DEVFREQ` 配置项、`Makefile` 中 `obj-$(CONFIG_ARM_ROCKCHIP_DMC_DEVFREQ) += rockchip_dmc.o`。
-3. 在修改后的源码目录执行 `git diff` 生成 unified diff（保持 `diff --git a/... b/...`、`--- a/...`、`+++ b/...` 的标准 `-p1` 格式，兼容上游 `lsdiff -s --strip=1` 和 `patch --batch -p1 -N`），覆盖 `patches/kernel/` 对应文件。
+3. 在修改后的源码目录执行 `git diff` 生成 unified diff（保持 `diff --git a/... b/...`、`--- a/...`、`+++ b/...` 的标准 `-p1` 格式，兼容上游 `lsdiff -s --strip=1` 和 `patch --batch -p1 -N`），覆盖 `patches/kernel/` 对应文件；若冲突属于 `0003`（厂商 `rknpu` 驱动与设备树补丁，路径在 `patches/npu-official/` 下），请同样更新 `patches/npu-official/0003-*.patch`，或临时改用 `--npu-driver mainline` 构建（该模式不使用 `0003`）。
 4. 先运行 `check-patches`（手动触发或本地按该 workflow 的命令执行），确认补丁干净应用、3 个配置键经 `olddefconfig` 后保持 `=y`、驱动 `.o` 与 DTB 编译通过，再触发完整镜像构建。
 
 ### 3.2 上游调整 `LINUXCONFIG` / `KERNELPATCHDIR` 或升级内核分支

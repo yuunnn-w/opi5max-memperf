@@ -114,6 +114,7 @@ def build_on_windows(args) -> int:
         f"  --release '{args.release}'",
         f"  --image-variant '{args.image_variant}'",
         f"  --ddr '{args.ddr}'",
+        f"  --npu-driver '{args.npu_driver}'",
         f"  --pin-upstream '{args.pin_upstream}'",
         f"  --clean '{args.clean}'",
     ]
@@ -142,6 +143,7 @@ def main() -> int:
     ap.add_argument("--release", default="resolute", choices=["resolute", "trixie"])
     ap.add_argument("--image-variant", default="desktop", choices=["desktop", "server", "minimal"])
     ap.add_argument("--ddr", default="2750", choices=["2750", "stock"])
+    ap.add_argument("--npu-driver", default="official", choices=["official", "mainline"], help="NPU driver: official Rockchip RKNPU (default) or mainline Rocket")
     ap.add_argument("--pin-upstream", default="no", choices=["yes", "no"])
     ap.add_argument("--proxy", default="", help="HTTP(S) proxy URL for downloads (e.g. http://127.0.0.1:7890)")
     ap.add_argument("--clean", default="no", choices=["yes", "no"])
@@ -169,6 +171,7 @@ def main() -> int:
         "--release", args.release,
         "--image-variant", args.image_variant,
         "--ddr", args.ddr,
+        "--npu-driver", args.npu_driver,
         "--pin-upstream", args.pin_upstream,
         "--clean", args.clean,
     ]

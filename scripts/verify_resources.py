@@ -24,6 +24,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo-root", default=str(REPO_ROOT_DEFAULT))
     ap.add_argument("--require-tarball", action="store_true", help="Also require the optional kernel tarball to be present and valid")
+    ap.add_argument("--npu-driver", default="official", choices=["official", "mainline"], help="NPU driver mode being verified (default official)")
     args = ap.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
@@ -33,6 +34,10 @@ def main() -> int:
 
     for res in manifest["resources"]:
         kind = res["kind"]
+        modes = res.get("npu_driver_modes")
+        if modes and args.npu_driver not in modes:
+            print(f"  [skip] {res['id']} (not used for npu_driver={args.npu_driver})")
+            continue
         if kind == "raw_file":
             p = repo_root / res["local_cache"]
             if not p.is_file():

@@ -60,6 +60,22 @@ python3 scripts/fetch_upstreams.py --latest --with-kernel-tarball
 - **使用官方 BL31 v1.56 的原因**：
   上游家族配置 `external/config/sources/families/include/rockchip64_common.inc:70-79` 中，只有 `BRANCH == "next"` 会把 `BL31_PATH` 指到预编译的 mainline TF-A `rk3588_bl31_tfa_v2.13.0.elf`（`current` 分支仍使用瑞芯微 `rk3588_bl31_v1.56.elf`）。mainline TF-A 的 RK3588 平台代码没有实现瑞芯微私有的 DDR SMC 服务（`SIP_DRAM_CONFIG = 0x82000008` / `SIP_SHARE_MEM = 0x82000009` 及 DDR CM0 邮箱频率切换协议），这些是 RK3588 进行 DDR 动态调频（DVFS）与电压配对所需的固件接口。改用官方 BL31 v1.56 后，内核 DMC 驱动可通过 SMC 正常完成探测与切频。
 
+### 2.3a 官方 NPU 内核驱动与 RKNN 运行时（`--npu-driver official`，默认模式）
+
+- **厂商 NPU 内核驱动源码**（对应 `patches/npu-official/0003`）：
+  - 主来源：`https://github.com/rockchip-linux/kernel` 分支 `develop-6.12`，解析分支 commit `470f9dccbdc42e7b8a824d0a5c5640a10e9457d2` 下的 `drivers/rknpu`（驱动版本 `0.9.8`），许可证 **GPL-2.0**（见 `manifest.json` 中 `rockchip_rknpu_driver_kernel`）。
+  - 主线兼容参考：`https://github.com/w568w/rknpu-module` commit `d54da0ea6c2e9fe86b1fef9472a3943dc65edd89`（**GPL-2.0**，仅作部分文件与主线 DRM/dma-buf 兼容改动的参考来源，`manifest.json` `reference_only` 记录）。补丁已按目标 `orange-pi-7.3` 内核做电源域、共享中断与 IOMMU 映射适配。
+- **官方 RKNN 闭源运行时**（构建时从 `airockchip/rknn-toolkit2` 拉取，**不提交进 git**；`fetch_upstreams.py` 默认在 `official` 模式下载并核对 SHA256）：
+  - 仓库：<https://github.com/airockchip/rknn-toolkit2>，固定 commit `2c723177a94fac65cbc036d722907ddbc91980cf`（提交说明 `Update RKNN SDK to V2.5.0`，SDK 版本 `V2.5.0`）。
+
+| 文件 | 上游仓库内路径 | 本地缓存（gitignored） | 大小（字节） | SHA256 |
+|---|---|---|---|---|
+| `librknnrt.so` | `rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so` | `.cache/upstream/rknn-runtime/librknnrt.so` | 8,189,368 | `4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0` |
+| `LICENSE` | `LICENSE` | `.cache/upstream/rknn-runtime/LICENSE`（仓库内许可副本 `LICENSES/LICENSE.rknn-toolkit2`） | 7,639 | `d005b4a9a787ac1023fc7d353d9f263047e892b4edb9207303915e4a29b93c8e` |
+
+  - 下载 URL 形式：`https://raw.githubusercontent.com/airockchip/rknn-toolkit2/<commit>/<上游路径>`。
+  - **许可证**：随仓库分发的瑞芯微专有许可（原文保存在 `LICENSES/LICENSE.rknn-toolkit2`，并随镜像安装到 `/usr/share/licenses/librknnrt/LICENSE`）。本二进制不修改、不打补丁，原样由 `apply_overlay.py` 复制进 `userpatches/overlay/usr/lib/librknnrt.so` 安装到镜像 `/usr/lib/librknnrt.so`；`--npu-driver mainline` 时不拉取、不安装该二进制。
+
 ### 2.3 瑞芯微官方内核源码（用于协议与 ABI 交叉核对）
 
 - 仓库：**`https://github.com/rockchip-linux/kernel.git`**（瑞芯微官方 Linux 内核仓库，**不是** Orange Pi fork）

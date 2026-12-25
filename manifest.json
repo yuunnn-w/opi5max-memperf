@@ -36,6 +36,22 @@
       "pinned_ref": "a2cf6d7e382e3aea1eb39173174d9fa28cad15f3",
       "tarball_url_template": "https://codeload.github.com/ssvb/tinymembench/tar.gz/{ref}",
       "license": "MIT-like (see LICENSES/LICENSE.tinymembench)"
+    },
+    "rknn_toolkit2": {
+      "repo": "https://github.com/airockchip/rknn-toolkit2",
+      "branch": "master",
+      "pinned_ref": "2c723177a94fac65cbc036d722907ddbc91980cf",
+      "license": "Rockchip proprietary license (see LICENSES/LICENSE.rknn-toolkit2)",
+      "notes": "Official RKNN SDK V2.5.0 (librknnrt runtime and license); fetched only for npu_driver=official."
+    },
+    "rockchip_rknpu_driver_kernel": {
+      "repo": "https://github.com/rockchip-linux/kernel.git",
+      "branch": "develop-6.12",
+      "pinned_ref": "470f9dccbdc42e7b8a824d0a5c5640a10e9457d2",
+      "directory": "drivers/rknpu",
+      "driver_version": "0.9.8",
+      "license": "GPL-2.0",
+      "notes": "Official vendor RKNPU kernel driver source base for patches/npu-official (port to mainline 7.3.8 in patch)."
     }
   },
   "resources": [
@@ -117,6 +133,42 @@
       "size_bytes": 274645083,
       "license": "GPL-2.0 WITH Linux-syscall-note",
       "role": "Only downloaded when fetch_upstreams.py --with-kernel-tarball is passed (used by check-patches CI and local smoke builds)."
+    },
+    {
+      "id": "rknn-librknnrt-so",
+      "name": "Rockchip official RKNN runtime librknnrt.so V2.5.0 (aarch64)",
+      "kind": "raw_file",
+      "npu_driver_modes": [
+        "official"
+      ],
+      "upstream_repo": "https://github.com/airockchip/rknn-toolkit2",
+      "upstream_branch": "master",
+      "pinned_ref": "2c723177a94fac65cbc036d722907ddbc91980cf",
+      "upstream_path": "rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so",
+      "url": "https://raw.githubusercontent.com/airockchip/rknn-toolkit2/2c723177a94fac65cbc036d722907ddbc91980cf/rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so",
+      "local_cache": ".cache/upstream/rknn-runtime/librknnrt.so",
+      "sha256": "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0",
+      "size_bytes": 8189368,
+      "license": "Rockchip rknn-toolkit2 LICENSE (see LICENSES/LICENSE.rknn-toolkit2)",
+      "role": "Installed into /usr/lib/librknnrt.so when --npu-driver official so userspace RKNN API works with the vendor rknpu kernel driver. Never committed to git."
+    },
+    {
+      "id": "rknn-runtime-license",
+      "name": "Rockchip rknn-toolkit2 LICENSE (distributed with librknnrt)",
+      "kind": "raw_file",
+      "npu_driver_modes": [
+        "official"
+      ],
+      "upstream_repo": "https://github.com/airockchip/rknn-toolkit2",
+      "upstream_branch": "master",
+      "pinned_ref": "2c723177a94fac65cbc036d722907ddbc91980cf",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/airockchip/rknn-toolkit2/2c723177a94fac65cbc036d722907ddbc91980cf/LICENSE",
+      "local_cache": ".cache/upstream/rknn-runtime/LICENSE",
+      "sha256": "d005b4a9a787ac1023fc7d353d9f263047e892b4edb9207303915e4a29b93c8e",
+      "size_bytes": 7639,
+      "license": "Rockchip rknn-toolkit2 LICENSE",
+      "role": "License text copied to /usr/share/licenses/librknnrt/LICENSE on target rootfs in official NPU mode."
     }
   ],
   "reference_only": [
@@ -136,6 +188,13 @@
       "sha256_note": "Reference only; orangepi-build downloads and verifies its own toolchain automatically during build.",
       "license": "GPL-3.0 with GCC Runtime Library Exception",
       "role": "Reference cross toolchain version only; normal builds use orangepi-build's built-in toolchain management."
+    },
+    {
+      "id": "ref-w568w-rknpu-module",
+      "upstream_repo": "https://github.com/w568w/rknpu-module",
+      "pinned_ref": "d54da0ea6c2e9fe86b1fef9472a3943dc65edd89",
+      "license": "GPL-2.0",
+      "role": "Mainline compatibility adaptation reference for porting official Rockchip rknpu v0.9.8 to Linux 7.3.8."
     }
   ]
 }

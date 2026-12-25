@@ -27,6 +27,13 @@ What the overlay changes:
 
 The default DMC governor is `performance` (locks 2736 MHz with `center` = 875 mV / `mem` = 750 mV). Switching to `simple_ondemand` (`upthreshold=40`, `downdifferential=20`) is verified on hardware to perform real DVFS: idle down to 528 MHz after ~6 s, back to 2736 MHz within ~1 s under memory load.
 
+### 1.1 NPU driver option (`--npu-driver official|mainline`, default `official`)
+
+- **`official` (default)**: integrates Rockchip's vendor NPU kernel driver (`drivers/rknpu` v0.9.8 from `rockchip-linux/kernel` `develop-6.12`, ported to `orange-pi-7.3` in `patches/npu-official/0003`), disables open-source Rocket (`CONFIG_DRM_ACCEL_ROCKET` unset), sets `CONFIG_ROCKCHIP_RKNPU=m`, switches the board NPU DT nodes to the vendor binding, and auto-loads `rknpu` at boot. Through upstream `userpatches/customize-image.sh` and `userpatches/overlay/` it also installs the official RKNN runtime `librknnrt.so` (RKNN SDK V2.5.0, fetched at build time from `airockchip/rknn-toolkit2` at a pinned commit with SHA256 verification — **never committed to git**) together with its license text. Default devfreq governor is `performance`.
+- **`mainline`**: uses the upstream/mainline open-source Rocket driver (`CONFIG_DRM_ACCEL_ROCKET=m`), applies only DMC patches `0001`/`0002` and `config/kernel.fragment`, keeps upstream `rknn_core_*` DT nodes and `rocket.ko`, and does not install `rknpu` or `librknnrt.so`.
+
+Selection: pass `--npu-driver mainline` to `build_upstream.sh`, `build.py`, or `apply_overlay.py` (switching modes in the same checkout removes files from the previous mode automatically), or choose `npu_driver` in the `build-image` `workflow_dispatch` input. Automatic `push`/`repository_dispatch` runs default to `official`. Both modes keep all memory fixes and share the upstream rootfs `.tar.lz4` cache.
+
 ---
 
 ## 2. Repository layout
@@ -75,7 +82,7 @@ sudo bash scripts/build_upstream.sh \
   --dist-dir "$PWD/dist"
 ```
 
-Common options: `--release resolute|trixie`, `--image-variant desktop|server|minimal`, `--ddr 2750|stock`, `--pin-upstream yes|no`, `--proxy <url>`, `--clean yes`, `--kernel-config <LINUXCONFIG>`, `--kernel-patch-dir <KERNELPATCHDIR>`. Full list: `sudo bash scripts/build_upstream.sh --help`.
+Common options: `--release resolute|trixie`, `--image-variant desktop|server|minimal`, `--ddr 2750|stock`, `--npu-driver official|mainline` (default `official`), `--pin-upstream yes|no`, `--proxy <url>`, `--clean yes`, `--kernel-config <LINUXCONFIG>`, `--kernel-patch-dir <KERNELPATCHDIR>`. Full list: `sudo bash scripts/build_upstream.sh --help`.
 
 The output directory (`--dist-dir`) contains:
 - `*_memperf.img` and `.img.sha256`: final flashable image and checksum;

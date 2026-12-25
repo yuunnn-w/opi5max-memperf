@@ -173,7 +173,9 @@ DDR blob 参数表以 `0x12345678` 为小端 magic，LPDDR5 四个频率打包�
 | 写入路径（相对于 `orangepi-build` 根目录） | 内容 |
 |---|---|
 | `userpatches/<LINUXCONFIG>.config` | 上游 `external/config/kernel/<LINUXCONFIG>.config` 合并 `config/kernel.fragment` 后的完整配置 |
-| `userpatches/kernel/<KERNELPATCHDIR>/*.patch` | 复制 `patches/kernel/*.patch`（清理上次本工具记录但已删除的旧补丁） |
+| `userpatches/kernel/<KERNELPATCHDIR>/*.patch` | 复制 `patches/kernel/*.patch`，并在 `--npu-driver official` 时追加 `patches/npu-official/*.patch`（清理上次本工具记录的全部旧补丁） |
+| `userpatches/overlay/`（仅 `official`） | 安装 `overlay/rootfs-official/`（udev 规则、`modules-load.d/90-rknpu.conf`）、SHA256 校验后的 `librknnrt.so` 与许可证文件；`mainline` 时清理本工具上次写入的 overlay 文件 |
+| `userpatches/customize-image.sh`（仅 `official`） | 在 chroot 内把 bind 挂载到 `/tmp/overlay` 的文件复制到 `/` 并运行 `ldconfig`；`mainline` 时删除（由上游恢复默认空模板） |
 | `userpatches/lib.config` | 由 `overlay/lib.config.template` 渲染：设置并导出 `BL31_PATH` 与 `BL31`、替换 `UBOOT_TARGET_MAP` 的 `BL31=` 项，固定模式下设置 `KERNELBRANCH="commit:<sha>"` |
 | `userpatches/config-default.conf` | 非交互默认参数（`BOARD`、`BRANCH`、`BUILD_DESKTOP`、`BUILD_MINIMAL`、`EXIT_PATCHING_ERROR=yes`、`DEST_LANG="en_US.UTF-8"` 等） |
 | `userpatches/config-example.conf` | 与 `config-default.conf` 内容相同，防止上游 `build.sh` 自动创建 `ln -fs config-example.conf userpatches/config-default.conf` 符号链接覆盖我们的配置 |
@@ -213,3 +215,12 @@ CI 的 `build-image.yml` 使用 `--build-opt rootfs` 分两阶段调用该脚本
 - 每个镜像节点写入 `compression = "none"`、`data-offset`（相对 `base = align512(fdt_totalsize)` 的偏移，按 512 字节递增对齐）、`data-size` 和 `hash` 子节点（`algo = "sha256"`，`value` 为 32 字节原始 SHA256）；
 - `/configurations/conf` 写入 `firmware = "atf-1"`、`loadables = "uboot", "atf-2", "atf-3"`、`fdt = "fdt"`、`description` 与 `rollback-index`，并保留无 `value` 的 `signature` 元数据节点，使 FIT 节点属性树与官方可启动 FIT 完全一致；
 - 写入前检查新 FIT 不越过 rootfs 分区起始 LBA，且 FIT 末尾到 rootfs 之间的保留区域全部为零，绝不覆盖其它扇区数据；写入后立即从镜像重新读出校验所有 SHA256、`uboot`/`fdt` 未变及 BL31 各段字节完全一致（幂等，可重复执行）。
+
+### 5.5 NPU 驱动可切换集成（`--npu-driver`）
+
+构建入口支持 `--npu-driver official`（默认）与 `--npu-driver mainline`：
+
+- **上游机制与缓存**：上游 `create_rootfs_cache` 生成的 rootfs `.tar.lz4` 缓存早于 `customize_image()` 生成。本项目把 NPU 相关的用户态文件放在 `userpatches/overlay` 与 `userpatches/customize-image.sh` 中，它们在缓存解包后的 `customize_image()` 阶段生效，因此两种 NPU 模式共享同一份上游 rootfs 缓存，不增加 Stage 1 构建开销。
+- **`official` 模式**：应用 `patches/npu-official/0003`（厂商 `drivers/rknpu` v0.9.8 移植到 Linux 7.3.8 并把 5 Max NPU 设备树切到厂商绑定），合并 `config/npu-official.fragment`（关闭 `DRM_ACCEL_ROCKET`，`CONFIG_ROCKCHIP_RKNPU=m`），并通过上游 overlay 安装官方 `librknnrt.so`、udev 规则与开机模块加载配置。
+- **`mainline` 模式**：只应用 `patches/kernel/0001`、`0002` 与 `config/kernel.fragment` + `config/npu-mainline.fragment`（`CONFIG_DRM_ACCEL_ROCKET=m`、`CONFIG_ROCKCHIP_RKNPU` 关闭），保持上游 Rocket 设备树与模块，不写入 NPU overlay。
+- **`0003` 驱动的关键平台适配**：除主线 DRM/devfreq/IOMMU API 适配外，模块初始化在注册平台驱动前先保持 NPU 各电源域上电（避免上游 `rk_iommu` 恢复合并 IOMMU 节点时访问尚未上电子域的 MMU bank），并在 NPU 运行时挂起期间让共享 IRQ 处理函数直接返回 `IRQ_NONE`（避免对时钟已关的 NPU 寄存器做 MMIO 写入）。

@@ -1,0 +1,4 @@
+# Rockchip vendor RKNPU DRM render/primary nodes on RK3588.
+SUBSYSTEM=="drm", KERNEL=="renderD*", SUBSYSTEMS=="platform", KERNELS=="*npu*", MODE="0660", GROUP="render", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card*", SUBSYSTEMS=="platform", KERNELS=="*npu*", MODE="0660", GROUP="video", TAG+="uaccess"
+KERNEL=="rknpu", MODE="0660", GROUP="render", TAG+="uaccess"

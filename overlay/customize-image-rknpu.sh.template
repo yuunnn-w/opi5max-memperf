@@ -1,0 +1,13 @@
+#!/bin/bash
+# opi5max-memperf rootfs customization for official NPU driver mode (runs inside target chroot).
+# userpatches/overlay on host is bind-mounted read-only at /tmp/overlay inside chroot.
+
+set -e
+
+cp -a /tmp/overlay/. /
+
+if [[ -x /sbin/ldconfig || -f /sbin/ldconfig ]]; then
+    /sbin/ldconfig || true
+fi
+
+exit 0
