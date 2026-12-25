@@ -1352,7 +1352,7 @@
 +MODULE_ALIAS("of:N*T*Crockchip,rv1126b-rknpu");
 +MODULE_ALIAS("of:N*T*Crockchip,rv1126b-rknpuC*");
 +
-+MODULE_INFO(srcversion, "05137427DEB893390FD2B90");
++MODULE_INFO(srcversion, "BA8ABB66494A8549536AC47");
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_debugger.c
 @@ -0,0 +1,609 @@
@@ -3623,7 +3623,7 @@
 +	}
 +
 +	rknpu_dev->bypass_irq_handler = bypass_irq_handler;
-+	rknpu_dev->bypass_soft_reset = bypass_soft_reset;
++	rknpu_dev->bypass_soft_reset = true;
 +
 +	rknpu_reset_get(rknpu_dev);
 +
@@ -6845,7 +6845,7 @@
 +}
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_reset.c
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,159 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) Rockchip Electronics Co., Ltd.
@@ -6946,7 +6946,6 @@
 +int rknpu_soft_reset(struct rknpu_device *rknpu_dev)
 +{
 +#ifndef FPGA_PLATFORM
-+	struct iommu_domain *domain = NULL;
 +	struct rknpu_subcore_data *subcore_data = NULL;
 +	int ret = 0, i = 0;
 +
@@ -6986,13 +6985,15 @@
 +		return ret;
 +	}
 +
-+	if (rknpu_dev->iommu_en)
-+		domain = iommu_get_domain_for_dev(rknpu_dev->dev);
-+
-+	if (domain) {
-+		iommu_detach_device(domain, rknpu_dev->dev);
-+		iommu_attach_device(domain, rknpu_dev->dev);
-+	}
++	/*
++	 * Do NOT detach/attach the device from its IOMMU domain on mainline.
++	 * iommu_detach_device() switches an owned group to blocking_domain and
++	 * the subsequent iommu_attach_device() cannot restore a DMA-managed
++	 * default domain for an owned group (returns -EINVAL, ignored here).
++	 * That leaves the NPU on a broken domain and all subsequent jobs time out.
++	 * NPU soft reset only resets the NPU core SRST lines; IOMMU page tables
++	 * live in system memory and remain valid.
++	 */
 +
 +	rknpu_dev->soft_reseting = false;
 +
