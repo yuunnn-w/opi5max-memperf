@@ -31,7 +31,7 @@
 
 | 模式 | 说明 |
 |---|---|
-| `official`（默认） | 使用瑞芯微官方厂商 NPU 驱动 `drivers/rknpu`（v0.9.8，源自 `rockchip-linux/kernel` `develop-6.12` 并适配到 `orange-pi-7.3`，补丁位于 `patches/npu-official/0003`）。关闭开源 Rocket（`CONFIG_DRM_ACCEL_ROCKET` 未设置），启用 `CONFIG_ROCKCHIP_RKNPU=m`，将板级 NPU 设备树切换为厂商绑定，并开机自动加载 `rknpu`。同时通过上游原生 `userpatches/customize-image.sh` 与 `userpatches/overlay/` 安装官方 RKNN 闭源运行时 `librknnrt.so`（RKNN SDK V2.5.0，构建时从 `airockchip/rknn-toolkit2` 固定 commit 拉取并校验 SHA256，**仓库内不存放二进制**）及许可证文本。默认 devfreq governor 为 `performance`（锁定 OPP 最高档），可通过 `/sys/class/devfreq/fdab0000.npu/governor` 切换。 |
+| `official`（默认） | 使用瑞芯微官方厂商 NPU 驱动 `drivers/rknpu`（v0.9.8，源自 `rockchip-linux/kernel` `develop-6.12` 并适配到 `orange-pi-7.3`，补丁位于 `patches/npu-official/0003`）。驱动支持 16 个独立 IOMMU 域（`iommu_domain_id` 0–15，每域独立页表与 4 GiB IOVA 空间）。关闭开源 Rocket（`CONFIG_DRM_ACCEL_ROCKET` 未设置），启用 `CONFIG_ROCKCHIP_RKNPU=m`，将板级 NPU 设备树切换为厂商绑定，并开机自动加载 `rknpu`。同时通过上游原生 `userpatches/customize-image.sh` 与 `userpatches/overlay/` 安装官方 RKNN 闭源运行时 `librknnrt.so`（RKNN SDK V2.5.0，构建时从 `airockchip/rknn-toolkit2` 固定 commit 拉取并校验 SHA256，**仓库内不存放二进制**）及许可证文本。默认 devfreq governor 为 `performance`（锁定 OPP 最高档），可通过 `/sys/class/devfreq/fdab0000.npu/governor` 切换。 |
 | `mainline` | 使用 Linux 主线/上游内核自带的开源 Rocket NPU 驱动（`CONFIG_DRM_ACCEL_ROCKET=m`），只应用 DMC 补丁 `0001`、`0002` 与 `config/kernel.fragment`，保持上游原生 `rknn_core_*` 设备树与 `rocket.ko` 模块，不安装 `rknpu` 补丁、`librknnrt.so` 或相关配置。 |
 
 切换方式：

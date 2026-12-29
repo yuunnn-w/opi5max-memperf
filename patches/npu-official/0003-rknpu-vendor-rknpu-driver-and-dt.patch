@@ -1,23 +1,3 @@
---- a/drivers/Kconfig
-+++ b/drivers/Kconfig
-@@ -186,6 +186,7 @@
- source "drivers/pmdomain/Kconfig"
- 
- source "drivers/devfreq/Kconfig"
-+source "drivers/rknpu/Kconfig"
- 
- source "drivers/extcon/Kconfig"
- 
---- a/drivers/Makefile
-+++ b/drivers/Makefile
-@@ -164,6 +164,7 @@
- obj-$(CONFIG_HYPERV)		+= hv/
- 
- obj-$(CONFIG_PM_DEVFREQ)	+= devfreq/
-+obj-$(CONFIG_ROCKCHIP_RKNPU)	+= rknpu/
- obj-$(CONFIG_EXTCON)		+= extcon/
- obj-$(CONFIG_MEMORY)		+= memory/
- obj-$(CONFIG_IIO)		+= iio/
 --- a/arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-max.dts
 +++ b/arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-max.dts
 @@ -197,3 +197,70 @@
@@ -91,6 +71,26 @@
 +&rknn_mmu_2 {
 +	status = "disabled";
 +};
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -186,6 +186,7 @@
+ source "drivers/pmdomain/Kconfig"
+ 
+ source "drivers/devfreq/Kconfig"
++source "drivers/rknpu/Kconfig"
+ 
+ source "drivers/extcon/Kconfig"
+ 
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -164,6 +164,7 @@
+ obj-$(CONFIG_HYPERV)		+= hv/
+ 
+ obj-$(CONFIG_PM_DEVFREQ)	+= devfreq/
++obj-$(CONFIG_ROCKCHIP_RKNPU)	+= rknpu/
+ obj-$(CONFIG_EXTCON)		+= extcon/
+ obj-$(CONFIG_MEMORY)		+= memory/
+ obj-$(CONFIG_IIO)		+= iio/
 --- /dev/null
 +++ b/drivers/rknpu/Kconfig
 @@ -0,0 +1,31 @@
@@ -280,7 +280,7 @@
 +#endif
 --- /dev/null
 +++ b/drivers/rknpu/include/rknpu_drv.h
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,192 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Copyright (C) Rockchip Electronics Co., Ltd.
@@ -300,6 +300,7 @@
 +#include <linux/version.h>
 +#include <linux/hrtimer.h>
 +#include <linux/miscdevice.h>
++#include <linux/iova.h>
 +
 +
 +#include "rknpu_job.h"
@@ -382,6 +383,12 @@
 +	struct rknpu_timer timer;
 +};
 +
++struct rknpu_iommu_iovad {
++	struct iova_domain *iovad;
++	bool owned;
++	bool ready;
++};
++
 +/**
 + * RKNPU device
 + *
@@ -451,6 +458,7 @@
 +	int iommu_domain_num;
 +	int iommu_domain_id;
 +	struct iommu_domain *iommu_domains[RKNPU_MAX_IOMMU_DOMAIN_NUM];
++	struct rknpu_iommu_iovad iommu_iovads[RKNPU_MAX_IOMMU_DOMAIN_NUM];
 +	struct sg_table *cache_sgt[RKNPU_CACHE_SG_TABLE_NUM];
 +	atomic_t iommu_domain_refcount;
 +};
@@ -2211,7 +2219,7 @@
 +EXPORT_SYMBOL(rknpu_devfreq_runtime_resume);
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_drv.c
-@@ -0,0 +1,1888 @@
+@@ -0,0 +1,1902 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) Rockchip Electronics Co., Ltd.
@@ -3815,8 +3823,21 @@
 +			rknpu_dev->config->cache_sgt_init(rknpu_dev);
 +	}
 +
-+	if (rknpu_dev->iommu_en)
-+		rknpu_iommu_init_domain(rknpu_dev);
++	if (rknpu_dev->iommu_en) {
++		ret = iova_cache_get();
++		if (ret) {
++			LOG_DEV_ERROR(dev, "failed to get iova cache, ret: %d\n",
++				      ret);
++			goto err_remove_wq;
++		}
++		ret = rknpu_iommu_init_domain(rknpu_dev);
++		if (ret) {
++			LOG_DEV_ERROR(dev, "failed to init iommu domain, ret: %d\n",
++				      ret);
++			iova_cache_put();
++			goto err_remove_wq;
++		}
++	}
 +
 +	rknpu_power_off(rknpu_dev);
 +	atomic_set(&rknpu_dev->power_refcount, 0);
@@ -3899,6 +3920,7 @@
 +
 +	if (rknpu_dev->iommu_en) {
 +		rknpu_iommu_free_domains(rknpu_dev);
++		iova_cache_put();
 +		iommu_group_put(rknpu_dev->iommu_group);
 +	}
 +
@@ -4189,7 +4211,7 @@
 +}
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_gem.c
-@@ -0,0 +1,1492 @@
+@@ -0,0 +1,1579 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) Rockchip Electronics Co., Ltd.
@@ -4205,8 +4227,11 @@
 +#include <linux/delay.h>
 +#include <linux/shmem_fs.h>
 +#include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
 +#include <linux/iommu.h>
++#include <linux/mm.h>
 +#include <linux/pfn.h>
++#include <linux/slab.h>
 +#include <linux/version.h>
 +#include <asm/cacheflush.h>
 +#include <linux/vmalloc.h>
@@ -4652,6 +4677,21 @@
 +	}
 +
 +	rknpu_obj->iommu_domain_id = iommu_domain_id;
++
++	/*
++	 * Contiguous BOs are allocated through the DMA API, which always maps
++	 * into the default (domain 0) page table.  Force the page-backed
++	 * non-contiguous path when a non-zero domain is requested so the BO is
++	 * mapped into that domain's page table.
++	 */
++	if (rknpu_dev->iommu_en && iommu_domain_id != 0 &&
++	    !(flags & RKNPU_MEM_NON_CONTIGUOUS)) {
++		LOG_DEV_WARN(
++			rknpu_dev->dev,
++			"force non-contiguous allocation for iommu domain %d\n",
++			iommu_domain_id);
++		flags |= RKNPU_MEM_NON_CONTIGUOUS;
++	}
 +
 +	if (!rknpu_dev->iommu_en && (flags & RKNPU_MEM_NON_CONTIGUOUS)) {
 +		/*
@@ -5612,6 +5652,65 @@
 +	return 0;
 +}
 +
++static bool rknpu_gem_sync_pages(struct device *dev,
++				 struct rknpu_gem_object *rknpu_obj,
++				 unsigned long offset, unsigned long size,
++				 uint32_t flags)
++{
++	unsigned long first_page = offset >> PAGE_SHIFT;
++	unsigned long last_page = (offset + size - 1) >> PAGE_SHIFT;
++	unsigned long page_idx;
++	unsigned long idx;
++	struct scatterlist *sgl;
++
++	if (!rknpu_obj->pages)
++		return false;
++
++	for (idx = first_page; idx <= last_page; idx++) {
++		if (!rknpu_obj->pages[idx])
++			return false;
++	}
++
++	sgl = kmalloc_array(64, sizeof(*sgl), GFP_KERNEL);
++	if (!sgl)
++		return false;
++
++	page_idx = first_page;
++	while (page_idx <= last_page) {
++		unsigned int nents =
++			min_t(unsigned long, 64, last_page - page_idx + 1);
++		unsigned int i;
++
++		sg_init_table(sgl, nents);
++		for (i = 0; i < nents; i++) {
++			unsigned long cur = page_idx + i;
++			unsigned int page_off = 0;
++			unsigned int len = PAGE_SIZE;
++
++			if (cur == first_page)
++				page_off = offset & ~PAGE_MASK;
++			if (cur == last_page)
++				len = ((offset + size - 1) & ~PAGE_MASK) + 1 -
++				      page_off;
++			else
++				len -= page_off;
++
++			sg_set_page(&sgl[i], rknpu_obj->pages[cur], len,
++				    page_off);
++		}
++
++		if (flags & RKNPU_MEM_SYNC_TO_DEVICE)
++			dma_sync_sg_for_device(dev, sgl, nents, DMA_TO_DEVICE);
++		if (flags & RKNPU_MEM_SYNC_FROM_DEVICE)
++			dma_sync_sg_for_cpu(dev, sgl, nents, DMA_FROM_DEVICE);
++
++		page_idx += nents;
++	}
++
++	kfree(sgl);
++	return true;
++}
++
 +int rknpu_gem_sync_ioctl(struct drm_device *dev, void *data,
 +			 struct drm_file *file_priv)
 +{
@@ -5656,6 +5755,16 @@
 +	if (ret)
 +		return ret;
 +
++	if (rknpu_gem_sync_pages(dev->dev, rknpu_obj, args->offset, size,
++				 args->flags)) {
++		rknpu_iommu_domain_put(rknpu_dev);
++		return 0;
++	}
++
++	/*
++	 * Fallback for buffers without a page array: the IOVA is only valid
++	 * in the default DMA domain, so use the DMA API sync helpers.
++	 */
 +	num_pages = (unsigned int)((rknpu_obj->size + PAGE_SIZE - 1) >> PAGE_SHIFT);
 +	for (i = 0; i < num_pages; i++) {
 +		unsigned long page_pos = (unsigned long)i << PAGE_SHIFT;
@@ -5684,23 +5793,631 @@
 +}
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_iommu.c
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,679 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) Rockchip Electronics Co., Ltd.
 + * Author: Felix Zeng <felix.zeng@rock-chips.com>
 + *
-+ * Mainline adaptation: use standard DMA mapping APIs instead of private
-+ * iommu_dma_cookie / iova_domain internals. Multi-domain IOVA switching is a
-+ * Rockchip BSP feature; a single shared IOMMU DMA domain already isolates IOVA
-+ * allocations per GEM object, so domain 0 is kept for all contexts.
++ * Multi-domain IOMMU support ported to the mainline 7.x IOMMU API.
++ *
++ * Domain 0 is the default DMA domain created by the IOMMU core; its IOVA
++ * allocator is the kernel DMA cookie's iova_domain.  Domains 1..15 are
++ * unmanaged paging domains allocated with iommu_paging_domain_alloc_flags(),
++ * each carrying a private IOVA allocator limited to the 32-bit NPU address
++ * window (4 GiB) and its own page table.
 + */
 +
++#include <linux/delay.h>
++#include <linux/dma-map-ops.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/iommu.h>
++#include <linux/iova.h>
++#include <linux/jiffies.h>
 +#include <linux/scatterlist.h>
++#include <linux/slab.h>
 +
 +#include "rknpu_iommu.h"
++
++#define RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS 6000
++#define RKNPU_IOVA_START_ADDR 0x08000000ULL
++#define RKNPU_IOVA_LIMIT_ADDR DMA_BIT_MASK(32)
++
++#if KERNEL_VERSION(6, 5, 0) <= LINUX_VERSION_CODE
++#define sg_is_dma_bus_address(sg) sg_dma_is_bus_address(sg)
++#endif
++
++#if defined(CONFIG_IOMMU_API)
++
++static struct iova_domain *
++rknpu_iommu_get_iovad(struct rknpu_device *rknpu_dev,
++		      struct iommu_domain *domain)
++{
++	int i;
++
++	if (!rknpu_dev || !domain)
++		return NULL;
++
++	for (i = 0; i < RKNPU_MAX_IOMMU_DOMAIN_NUM; i++) {
++		if (rknpu_dev->iommu_domains[i] == domain &&
++		    rknpu_dev->iommu_iovads[i].ready)
++			return rknpu_dev->iommu_iovads[i].iovad;
++	}
++
++	return NULL;
++}
++
++static dma_addr_t rknpu_iommu_alloc_iova(struct iova_domain *iovad,
++					 struct device *dev, size_t size,
++					 bool size_aligned)
++{
++	unsigned long shift = iova_shift(iovad);
++	unsigned long iova_len = size >> shift;
++	u64 dma_limit = dma_get_mask(dev);
++	unsigned long limit_pfn;
++	struct iova *new_iova = NULL;
++
++	if (!iova_len)
++		return 0;
++
++	if (!dma_limit)
++		dma_limit = RKNPU_IOVA_LIMIT_ADDR;
++
++	/* The NPU command stream uses 32-bit addresses, never map above 4 GiB */
++	dma_limit = min_t(u64, dma_limit, RKNPU_IOVA_LIMIT_ADDR);
++	limit_pfn = dma_limit >> shift;
++
++	new_iova = alloc_iova(iovad, iova_len, limit_pfn, size_aligned);
++	if (!new_iova)
++		return 0;
++
++	return (dma_addr_t)new_iova->pfn_lo << shift;
++}
++
++static void rknpu_iommu_free_iova(struct iova_domain *iovad, dma_addr_t iova)
++{
++	if (iovad && iova)
++		free_iova(iovad, iova_pfn(iovad, iova));
++}
++
++static int rknpu_dma_info_to_prot(enum dma_data_direction dir, bool coherent)
++{
++	int prot = coherent ? IOMMU_CACHE : 0;
++
++	switch (dir) {
++	case DMA_BIDIRECTIONAL:
++		return prot | IOMMU_READ | IOMMU_WRITE;
++	case DMA_TO_DEVICE:
++		return prot | IOMMU_READ;
++	case DMA_FROM_DEVICE:
++		return prot | IOMMU_WRITE;
++	default:
++		return 0;
++	}
++}
++
++/*
++ * Prepare a successfully-mapped scatterlist to give back to the caller.
++ *
++ * At this point the segments are already laid out by iommu_map_sg() to
++ * avoid individually crossing any boundaries, so we merely need to check a
++ * segment's start address to avoid concatenating across one.
++ */
++static int __finalise_sg(struct device *dev, struct scatterlist *sg, int nents,
++			 dma_addr_t dma_addr)
++{
++	struct scatterlist *s, *cur = sg;
++	unsigned long seg_mask = dma_get_seg_boundary(dev);
++	unsigned int cur_len = 0, max_len = dma_get_max_seg_size(dev);
++	int i, count = 0;
++
++	for_each_sg(sg, s, nents, i) {
++		/* Restore this segment's original unaligned fields first */
++#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
++		dma_addr_t s_dma_addr = sg_dma_address(s);
++#endif
++		unsigned int s_iova_off = sg_dma_address(s);
++		unsigned int s_length = sg_dma_len(s);
++		unsigned int s_iova_len = s->length;
++
++		sg_dma_address(s) = DMA_MAPPING_ERROR;
++		sg_dma_len(s) = 0;
++
++#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
++		if (sg_is_dma_bus_address(s)) {
++			if (i > 0)
++				cur = sg_next(cur);
++
++			sg_dma_unmark_bus_address(s);
++			sg_dma_address(cur) = s_dma_addr;
++			sg_dma_len(cur) = s_length;
++			sg_dma_mark_bus_address(cur);
++			count++;
++			cur_len = 0;
++			continue;
++		}
++#endif
++
++		s->offset += s_iova_off;
++		s->length = s_length;
++
++		/*
++		 * Now fill in the real DMA data. If...
++		 * - there is a valid output segment to append to
++		 * - and this segment starts on an IOVA page boundary
++		 * - but doesn't fall at a segment boundary
++		 * - and wouldn't make the resulting output segment too long
++		 */
++		if (cur_len && !s_iova_off && (dma_addr & seg_mask) &&
++		    (max_len - cur_len >= s_length)) {
++			/* ...then concatenate it with the previous one */
++			cur_len += s_length;
++		} else {
++			/* Otherwise start the next output segment */
++			if (i > 0)
++				cur = sg_next(cur);
++			cur_len = s_length;
++			count++;
++
++			sg_dma_address(cur) = dma_addr + s_iova_off;
++		}
++
++		sg_dma_len(cur) = cur_len;
++		dma_addr += s_iova_len;
++
++		if (s_length + s_iova_off < s_iova_len)
++			cur_len = 0;
++	}
++
++	return count;
++}
++
++/*
++ * If mapping failed, then just restore the original list,
++ * but making sure the DMA fields are invalidated.
++ */
++static void __invalidate_sg(struct scatterlist *sg, int nents)
++{
++	struct scatterlist *s;
++	int i;
++
++#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
++	for_each_sg(sg, s, nents, i) {
++		if (sg_is_dma_bus_address(s)) {
++			sg_dma_unmark_bus_address(s);
++		} else {
++			if (sg_dma_address(s) != DMA_MAPPING_ERROR)
++				s->offset += sg_dma_address(s);
++			if (sg_dma_len(s))
++				s->length = sg_dma_len(s);
++		}
++		sg_dma_address(s) = DMA_MAPPING_ERROR;
++		sg_dma_len(s) = 0;
++	}
++#else
++	for_each_sg(sg, s, nents, i) {
++		if (sg_dma_address(s) != DMA_MAPPING_ERROR)
++			s->offset += sg_dma_address(s);
++		if (sg_dma_len(s))
++			s->length = sg_dma_len(s);
++		sg_dma_address(s) = DMA_MAPPING_ERROR;
++		sg_dma_len(s) = 0;
++	}
++#endif
++}
++
++int rknpu_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
++			   int nents, enum dma_data_direction dir,
++			   bool iova_aligned)
++{
++	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++	struct iova_domain *iovad = NULL;
++	struct scatterlist *s = NULL, *prev = NULL;
++	int prot = rknpu_dma_info_to_prot(dir, dev_is_dma_coherent(dev));
++	dma_addr_t iova;
++	unsigned long iova_len = 0;
++	unsigned long mask = dma_get_seg_boundary(dev);
++	ssize_t ret = -EINVAL;
++	int i = 0;
++
++	iovad = rknpu_iommu_get_iovad(rknpu_dev, domain);
++	if (!iovad) {
++		LOG_DEV_ERROR(dev, "failed to get iova domain for map\n");
++		return 0;
++	}
++
++	/*
++	 * Work out how much IOVA space we need, and align the segments to
++	 * IOVA granules for the IOMMU driver to handle. With some clever
++	 * trickery we can modify the list in-place, but reversibly, by
++	 * stashing the unaligned parts in the as-yet-unused DMA fields.
++	 */
++	for_each_sg(sg, s, nents, i) {
++		size_t s_iova_off = iova_offset(iovad, s->offset);
++		size_t s_length = s->length;
++		size_t pad_len = (mask - iova_len + 1) & mask;
++
++		sg_dma_address(s) = s_iova_off;
++		sg_dma_len(s) = s_length;
++		s->offset -= s_iova_off;
++		s_length = iova_align(iovad, s_length + s_iova_off);
++		s->length = s_length;
++
++		/*
++		 * Due to the alignment of our single IOVA allocation, we can
++		 * depend on these assumptions about the segment boundary mask:
++		 * - If mask size >= IOVA size, then the IOVA range cannot
++		 *   possibly fall across a boundary, so we don't care.
++		 * - If mask size < IOVA size, then the IOVA range must start
++		 *   exactly on a boundary, therefore we can lay things out
++		 *   based purely on segment lengths without needing to know
++		 *   the actual addresses beforehand.
++		 * - The mask must be a power of 2, so pad_len == 0 if
++		 *   iova_len == 0, thus we cannot dereference prev the first
++		 *   time through here (i.e. before it has a meaningful value).
++		 */
++		if (pad_len && pad_len < s_length - 1) {
++			prev->length += pad_len;
++			iova_len += pad_len;
++		}
++
++		iova_len += s_length;
++		prev = s;
++	}
++
++	if (!iova_len) {
++		ret = __finalise_sg(dev, sg, nents, 0);
++		goto out;
++	}
++
++	iova = rknpu_iommu_alloc_iova(iovad, dev, iova_len, iova_aligned);
++	if (!iova) {
++		ret = -ENOMEM;
++		LOG_ERROR("failed to allocate IOVA: %zd\n", ret);
++		goto out_restore_sg;
++	}
++
++	ret = iommu_map_sg(domain, iova, sg, nents, prot, GFP_KERNEL);
++	if (ret < 0 || ret < iova_len) {
++		LOG_ERROR("failed to map SG: %zd\n", ret);
++		goto out_free_iova;
++	}
++
++	return __finalise_sg(dev, sg, nents, iova);
++
++out_free_iova:
++	rknpu_iommu_free_iova(iovad, iova);
++out_restore_sg:
++	__invalidate_sg(sg, nents);
++out:
++	if (ret < 0)
++		ret = 0;
++
++	return ret;
++}
++
++void rknpu_iommu_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
++			      int nents, enum dma_data_direction dir,
++			      bool iova_aligned)
++{
++	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++	struct iova_domain *iovad = rknpu_iommu_get_iovad(rknpu_dev, domain);
++	size_t iova_off = 0;
++	dma_addr_t end = 0, start = 0;
++	struct scatterlist *tmp = NULL;
++	dma_addr_t dma_addr = 0;
++	size_t size = 0;
++	int i = 0;
++
++	if (!iovad) {
++		LOG_DEV_ERROR(dev, "failed to get iova domain for unmap\n");
++		return;
++	}
++
++#if KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE
++	/*
++	 * The scatterlist segments are mapped into a single
++	 * contiguous IOVA allocation, the start and end points
++	 * just have to be determined.
++	 */
++	for_each_sg(sg, tmp, nents, i) {
++		if (sg_is_dma_bus_address(tmp)) {
++			sg_dma_unmark_bus_address(tmp);
++			continue;
++		}
++
++		if (sg_dma_len(tmp) == 0)
++			break;
++
++		start = sg_dma_address(tmp);
++		break;
++	}
++
++	nents -= i;
++	for_each_sg(tmp, tmp, nents, i) {
++		if (sg_is_dma_bus_address(tmp)) {
++			sg_dma_unmark_bus_address(tmp);
++			continue;
++		}
++
++		if (sg_dma_len(tmp) == 0)
++			break;
++
++		end = sg_dma_address(tmp) + sg_dma_len(tmp);
++	}
++#else
++	start = sg_dma_address(sg);
++	for_each_sg(sg_next(sg), tmp, nents - 1, i) {
++		if (sg_dma_len(tmp) == 0)
++			break;
++		sg = tmp;
++	}
++	end = sg_dma_address(sg) + sg_dma_len(sg);
++#endif
++
++	dma_addr = start;
++	size = end - start;
++	iova_off = iova_offset(iovad, start);
++
++	if (end) {
++		dma_addr -= iova_off;
++		size = iova_align(iovad, size + iova_off);
++		iommu_unmap(domain, dma_addr, size);
++		rknpu_iommu_free_iova(iovad, dma_addr);
++	}
++}
++
++int rknpu_iommu_init_domain(struct rknpu_device *rknpu_dev)
++{
++	struct iommu_domain *domain0;
++	int i;
++
++	if (!rknpu_dev->iommu_en)
++		return 0;
++
++	for (i = 0; i < RKNPU_MAX_IOMMU_DOMAIN_NUM; i++) {
++		rknpu_dev->iommu_domains[i] = NULL;
++		rknpu_dev->iommu_iovads[i].iovad = NULL;
++		rknpu_dev->iommu_iovads[i].owned = false;
++		rknpu_dev->iommu_iovads[i].ready = false;
++	}
++
++	domain0 = iommu_get_domain_for_dev(rknpu_dev->dev);
++	if (!domain0) {
++		LOG_DEV_ERROR(rknpu_dev->dev,
++			      "failed to get default iommu domain\n");
++		return -EINVAL;
++	}
++
++	/*
++	 * On 7.x the default DMA domain cookie starts with struct iova_domain
++	 * (see struct iommu_dma_cookie in drivers/iommu/dma-iommu.c).  Reuse it
++	 * so domain 0 shares the kernel IOVA allocator with the DMA API.
++	 */
++	if (domain0->cookie_type != IOMMU_COOKIE_DMA_IOVA ||
++	    !domain0->iova_cookie) {
++		LOG_DEV_ERROR(rknpu_dev->dev,
++			      "default iommu domain has no DMA iova cookie\n");
++		return -EINVAL;
++	}
++
++	rknpu_dev->iommu_domains[0] = domain0;
++	rknpu_dev->iommu_iovads[0].iovad =
++		(struct iova_domain *)domain0->iova_cookie;
++	rknpu_dev->iommu_iovads[0].owned = false;
++	rknpu_dev->iommu_iovads[0].ready = true;
++	rknpu_dev->iommu_domain_id = 0;
++	rknpu_dev->iommu_domain_num = 1;
++
++	return 0;
++}
++
++int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
++{
++	struct device *dev = rknpu_dev->dev;
++	struct iommu_domain *src_domain = NULL;
++	struct iommu_domain *dst_domain = NULL;
++	struct iova_domain *iovad = NULL;
++	int src_domain_id = 0;
++	int ret = -EINVAL;
++
++	if (!rknpu_dev->iommu_en)
++		return -EINVAL;
++
++	if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM) {
++		LOG_DEV_ERROR(
++			dev,
++			"invalid iommu domain id: %d, reuse domain id: %d\n",
++			domain_id, rknpu_dev->iommu_domain_id);
++		return -EINVAL;
++	}
++
++	src_domain_id = rknpu_dev->iommu_domain_id;
++	if (domain_id == src_domain_id)
++		return 0;
++
++	src_domain = iommu_get_domain_for_dev(dev);
++	if (!src_domain || src_domain != rknpu_dev->iommu_domains[src_domain_id]) {
++		LOG_DEV_ERROR(
++			dev,
++			"mismatch domain get from iommu_get_domain_for_dev\n");
++		return -EINVAL;
++	}
++
++	dst_domain = rknpu_dev->iommu_domains[domain_id];
++	if (dst_domain) {
++		iommu_detach_device(src_domain, dev);
++		ret = iommu_attach_device(dst_domain, dev);
++		if (ret) {
++			LOG_DEV_ERROR(
++				dev,
++				"failed to attach dst iommu domain, id: %d, ret: %d\n",
++				domain_id, ret);
++			if (iommu_attach_device(src_domain, dev)) {
++				LOG_DEV_ERROR(
++					dev,
++					"failed to reattach src iommu domain, id: %d\n",
++					src_domain_id);
++			}
++			return ret;
++		}
++		rknpu_dev->iommu_domain_id = domain_id;
++	} else {
++		dst_domain = iommu_paging_domain_alloc_flags(dev, 0);
++		if (IS_ERR_OR_NULL(dst_domain)) {
++			ret = IS_ERR(dst_domain) ? PTR_ERR(dst_domain) :
++						   -ENOMEM;
++			LOG_DEV_ERROR(dev,
++				      "failed to allocate iommu domain, ret: %d\n",
++				      ret);
++			return ret;
++		}
++
++		iovad = kzalloc(sizeof(*iovad), GFP_KERNEL);
++		if (!iovad) {
++			iommu_domain_free(dst_domain);
++			return -ENOMEM;
++		}
++		init_iova_domain(iovad, PAGE_SIZE,
++				 RKNPU_IOVA_START_ADDR >> PAGE_SHIFT);
++
++		iommu_detach_device(src_domain, dev);
++		ret = iommu_attach_device(dst_domain, dev);
++		if (ret) {
++			LOG_DEV_ERROR(
++				dev,
++				"failed to attach iommu domain, id: %d, ret: %d\n",
++				domain_id, ret);
++			if (iommu_attach_device(src_domain, dev)) {
++				LOG_DEV_ERROR(
++					dev,
++					"failed to reattach src iommu domain, id: %d\n",
++					src_domain_id);
++			}
++			put_iova_domain(iovad);
++			kfree(iovad);
++			iommu_domain_free(dst_domain);
++			return ret;
++		}
++
++		rknpu_dev->iommu_domains[domain_id] = dst_domain;
++		rknpu_dev->iommu_iovads[domain_id].iovad = iovad;
++		rknpu_dev->iommu_iovads[domain_id].owned = true;
++		rknpu_dev->iommu_iovads[domain_id].ready = true;
++		rknpu_dev->iommu_domain_id = domain_id;
++		rknpu_dev->iommu_domain_num++;
++	}
++
++	LOG_INFO("switch iommu domain from %d to %d\n", src_domain_id,
++		 domain_id);
++
++	return 0;
++}
++
++int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
++				      int domain_id)
++{
++	unsigned long timeout_jiffies =
++		msecs_to_jiffies(RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS);
++	unsigned long start = jiffies;
++	int ret = -EINVAL;
++
++	if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM)
++		return -EINVAL;
++
++	while (true) {
++		mutex_lock(&rknpu_dev->domain_lock);
++
++		if (domain_id == rknpu_dev->iommu_domain_id) {
++			atomic_inc(&rknpu_dev->iommu_domain_refcount);
++			mutex_unlock(&rknpu_dev->domain_lock);
++			break;
++		}
++
++		if (atomic_read(&rknpu_dev->iommu_domain_refcount) == 0) {
++			ret = rknpu_iommu_switch_domain(rknpu_dev, domain_id);
++			if (ret) {
++				LOG_DEV_ERROR(
++					rknpu_dev->dev,
++					"failed to switch iommu domain, id: %d, ret: %d\n",
++					domain_id, ret);
++				mutex_unlock(&rknpu_dev->domain_lock);
++				return ret;
++			}
++			atomic_inc(&rknpu_dev->iommu_domain_refcount);
++			mutex_unlock(&rknpu_dev->domain_lock);
++			break;
++		}
++
++		mutex_unlock(&rknpu_dev->domain_lock);
++
++		usleep_range(10, 100);
++		if (time_after(jiffies, start + timeout_jiffies)) {
++			LOG_DEV_ERROR(
++				rknpu_dev->dev,
++				"switch iommu domain time out, failed to switch iommu domain, id: %d\n",
++				domain_id);
++			return -EINVAL;
++		}
++	}
++
++	return 0;
++}
++
++int rknpu_iommu_domain_put(struct rknpu_device *rknpu_dev)
++{
++	atomic_dec_if_positive(&rknpu_dev->iommu_domain_refcount);
++
++	return 0;
++}
++
++void rknpu_iommu_free_domains(struct rknpu_device *rknpu_dev)
++{
++	int i = 0;
++
++	if (!rknpu_dev->iommu_en)
++		return;
++
++	if (rknpu_iommu_domain_get_and_switch(rknpu_dev, 0)) {
++		LOG_DEV_ERROR(rknpu_dev->dev, "%s error\n", __func__);
++		return;
++	}
++
++	for (i = 1; i < RKNPU_MAX_IOMMU_DOMAIN_NUM; i++) {
++		struct iommu_domain *domain = rknpu_dev->iommu_domains[i];
++		struct rknpu_iommu_iovad *iovad_state =
++			&rknpu_dev->iommu_iovads[i];
++
++		if (domain) {
++			/*
++			 * The device is attached to domain 0 at this point, so
++			 * every other domain is already detached and can be
++			 * freed without touching the hardware.
++			 */
++			iommu_domain_free(domain);
++			rknpu_dev->iommu_domains[i] = NULL;
++		}
++
++		if (iovad_state->owned && iovad_state->iovad) {
++			put_iova_domain(iovad_state->iovad);
++			kfree(iovad_state->iovad);
++		}
++		iovad_state->iovad = NULL;
++		iovad_state->owned = false;
++		iovad_state->ready = false;
++	}
++
++	rknpu_dev->iommu_iovads[0].iovad = NULL;
++	rknpu_dev->iommu_iovads[0].owned = false;
++	rknpu_dev->iommu_iovads[0].ready = false;
++	rknpu_dev->iommu_domain_num = 1;
++
++	rknpu_iommu_domain_put(rknpu_dev);
++}
++
++#else
 +
 +int rknpu_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
 +			   int nents, enum dma_data_direction dir,
@@ -5727,11 +6444,6 @@
 +
 +int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
 +{
-+	/*
-+	 * Keep logical domain IDs bookkeeping-only: all GEM IOVAs are allocated by
-+	 * the standard kernel DMA API inside the single attached IOMMU DMA domain,
-+	 * so buffers requested with any logical domain ID map without overlap.
-+	 */
 +	if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM)
 +		return -EINVAL;
 +	rknpu_dev->iommu_domain_id = domain_id;
@@ -5759,6 +6471,8 @@
 +{
 +	atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
 +}
++
++#endif
 --- /dev/null
 +++ b/drivers/rknpu/rknpu_job.c
 @@ -0,0 +1,1081 @@
